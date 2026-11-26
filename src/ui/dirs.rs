@@ -665,8 +665,8 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
             let depth = sorted.iter().map(|r| r.lines.len()).max().unwrap_or(0);
             let min_width =
                 dir_col_width(ui, prefix_chars, label_chars, &['x']) + depth as f32 * indent;
-            let single_column = state.ui.bookmarks_filter.len() == 1
-                || ui::list_column_count(ui, min_width) == 1;
+            let single_column =
+                state.ui.bookmarks_filter.len() == 1 || ui::list_column_count(ui, min_width) == 1;
 
             // A search leaves gaps in the tree, so it lists matches flat.
             let nest = state.ui.bookmarks_search.is_empty();

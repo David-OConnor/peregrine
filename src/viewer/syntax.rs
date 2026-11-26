@@ -100,7 +100,7 @@ fn lockfile_language(path: &Path) -> Option<&'static str> {
 /// How `language` comments out a line, from its grammar's metadata (Sublime
 /// Text's `.tmPreferences`): with a line comment where it has one, otherwise
 /// with a block comment around the line. `None` if it has neither.
-pub(super) fn comment(language: &str) -> Option<Comment> {
+pub(crate) fn comment(language: &str) -> Option<Comment> {
     // The grammars bundled here come without metadata.
     if matches!(language, "toml" | "ps1") {
         return Some(Comment::Line("# "));
@@ -145,7 +145,7 @@ impl Style {
 }
 
 #[derive(Default)]
-pub(super) struct Source {
+pub(crate) struct Source {
     style: Option<Style>,
     language: Option<&'static str>,
     /// The text `galley` shows.
@@ -177,7 +177,7 @@ impl Source {
     /// Highlighted as `language`, if given: at once where that's quick,
     /// otherwise once the background task is done. A changed `text` keeps
     /// the colors of the lines it didn't change meanwhile.
-    pub(super) fn galley(
+    pub(crate) fn galley(
         &mut self,
         ui: &Ui,
         text: &Arc<str>,

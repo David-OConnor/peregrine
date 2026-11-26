@@ -6,19 +6,54 @@ use std::{
 
 use egui::{Color32, ColorImage};
 use x11rb::{
+    CURRENT_TIME,
     connection::Connection,
-    protocol::xproto::{Atom, AtomEnum, ConnectionExt, GetPropertyReply},
+    protocol::xproto::{
+        Atom, AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, GetPropertyReply,
+    },
 };
 
-use super::{Application, ICON_PIXELS, RunningApps, raster_icon};
+use super::{Application, ICON_PIXELS, Owner, RunningApps, raster_icon};
 
 #[path = "linux/wayland.rs"]
 mod wayland;
+
+/// A window, to bring forward.
+pub(super) enum Target {
+    X11(u32),
+    /// Found again by these, as Wayland handles last only as long as their
+    /// connection.
+    Wayland {
+        app_id: String,
+        title: String,
+    },
+}
 
 struct Window {
     key: u32,
     app_id: String,
     title: String,
+    pid: Option<u32>,
+    target: Target,
+}
+
+/// An app's windows are all X11, or all Wayland.
+pub(super) fn activate(targets: &[Target]) -> Result<(), String> {
+    match &targets[0] {
+        Target::X11(_) => {
+            let windows: Vec<u32> = targets
+                .iter()
+                .filter_map(|target| match target {
+                    Target::X11(window) => Some(*window),
+                    Target::Wayland { .. } => None,
+                })
+                .collect();
+
+            activate_x11(&windows)
+                .ok_or_else(|| "Could not ask the window manager to bring it forward.".into())
+        }
+        Target::Wayland { app_id, title } => wayland::activate(app_id, title),
+    }
 }
 
 pub(super) fn collect(apps: &mut RunningApps<'_>) -> Result<Option<&'static str>, String> {
@@ -59,7 +94,13 @@ fn add_window(
     } else {
         app_id.to_ascii_lowercase()
     };
-    apps.add(key, || {
+    // Without a pid (as on Wayland), guess from the app ID: `org.gnome.Nautilus`
+    // runs as `nautilus`.
+    let owner = window.pid.map(Owner::Pid).or_else(|| {
+        let name = app_id.rsplit('.').next().unwrap_or(app_id);
+        (!name.is_empty()).then(|| Owner::Name(name.into()))
+    });
+    apps.add(key, owner, window.target, || {
         let (name, desktop_icon) = desktop.details(app_id);
         let name = name.unwrap_or_else(|| {
             if app_id.is_empty() {
@@ -79,7 +120,9 @@ x11rb::atom_manager! {
     Atoms: AtomsCookie {
         UTF8_STRING,
         _GTK_APPLICATION_ID,
+        _NET_ACTIVE_WINDOW,
         _NET_CLIENT_LIST,
+        _NET_CLIENT_LIST_STACKING,
         _NET_WM_ICON,
         _NET_WM_NAME,
         _NET_WM_PID,
@@ -125,6 +168,9 @@ fn x11_windows(apps: &mut RunningApps<'_>, desktop: &mut Desktop) -> Option<()> 
             {
                 continue;
             }
+            let pid = get(atoms._NET_WM_PID, AtomEnum::CARDINAL, 1)
+                .and_then(|reply| reply.value32()?.next())
+                .filter(|&pid| pid != 0);
             let app_id = property(
                 &conn,
                 key,
@@ -146,10 +192,7 @@ fn x11_windows(apps: &mut RunningApps<'_>, desktop: &mut Desktop) -> Option<()> 
                 })
             })
             .or_else(|| {
-                let pid = get(atoms._NET_WM_PID, AtomEnum::CARDINAL, 1)?
-                    .value32()?
-                    .next()?;
-                let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+                let exe = fs::read_link(format!("/proc/{}/exe", pid?)).ok()?;
                 Some(exe.file_name()?.to_string_lossy().into_owned())
             })
             .unwrap_or_default();
@@ -159,13 +202,63 @@ fn x11_windows(apps: &mut RunningApps<'_>, desktop: &mut Desktop) -> Option<()> 
                     get(AtomEnum::WM_NAME.into(), AtomEnum::STRING, 256).and_then(text_property)
                 })
                 .unwrap_or_default();
-            add_window(apps, desktop, Window { key, app_id, title }, || {
+            let window = Window {
+                key,
+                app_id,
+                title,
+                pid,
+                target: Target::X11(key),
+            };
+            add_window(apps, desktop, window, || {
                 let icons = get(atoms._NET_WM_ICON, AtomEnum::CARDINAL, 512 * 512 + 4096)?;
                 x11_icon(&icons.value32()?.collect::<Vec<_>>())
             });
         }
     }
     has_client_list.then_some(())
+}
+
+/// Asks the window manager, as a pager does, to activate the topmost of
+/// `windows`. That unminimizes it, and switches to its workspace.
+fn activate_x11(windows: &[u32]) -> Option<()> {
+    let (conn, _) = x11rb::connect(None).ok()?;
+    let atoms = Atoms::new(&conn).ok()?.reply().ok()?;
+
+    // The stacking list runs bottom to top.
+    let topmost = conn.setup().roots.iter().find_map(|screen| {
+        let stacking = property(
+            &conn,
+            screen.root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW,
+            65536,
+        )?;
+        let window = stacking.value32()?.filter(|w| windows.contains(w)).last()?;
+
+        Some((screen.root, window))
+    });
+    let (root, window) = match topmost {
+        Some(found) => found,
+        None => {
+            let window = *windows.first()?;
+            let root = conn.get_geometry(window).ok()?.reply().ok()?.root;
+
+            (root, window)
+        }
+    };
+
+    // Source 2: a pager, which window managers obey without second-guessing.
+    let message = ClientMessageEvent::new(
+        32,
+        window,
+        atoms._NET_ACTIVE_WINDOW,
+        [2, CURRENT_TIME, 0, 0, 0],
+    );
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    conn.send_event(false, root, mask, message).ok()?;
+    conn.flush().ok()?;
+
+    Some(())
 }
 
 fn property(

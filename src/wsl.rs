@@ -7,6 +7,7 @@
 
 use std::{
     fs,
+    io::Read,
     path::{Component, Path, PathBuf, Prefix},
     sync::Mutex,
 };
@@ -332,6 +333,102 @@ pub fn command_args(here: &Here, line: &str) -> Vec<String> {
         r#"exec "${SHELL:-sh}" -lc "$1""#,
         "sh",
         line,
+    ];
+
+    args.map(str::to_owned).to_vec()
+}
+
+/// `s` quoted for `sh`, where it needs it.
+fn sh_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+=,:@%/".contains(&b));
+    if plain {
+        return s.to_owned();
+    }
+
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Whether `path` looks like a Linux program: no extension, and an ELF
+/// binary or a `#!` script. Reads its first bytes. Never, outside Windows.
+pub fn is_linux_program(path: &Path) -> bool {
+    if !cfg!(windows) || path.extension().is_some() {
+        return false;
+    }
+
+    let mut magic = [0; 4];
+    let read = fs::File::open(fs_path(path)).and_then(|mut f| f.read_exact(&mut magic));
+
+    read.is_ok() && (magic == *b"\x7fELF" || magic.starts_with(b"#!"))
+}
+
+/// Where the program at `path` runs in `distro` (a file in a distro runs in
+/// that one), and the line that runs it there: `./name`, from its own dir.
+/// `None` where WSL can't reach it.
+pub fn program_line(path: &Path, distro: &str) -> Option<(Here, String)> {
+    let here = Here::of(path.parent()?, Some(distro))?;
+    let name = path.file_name()?.to_str()?;
+
+    Some((here, format!("./{}", sh_quote(name))))
+}
+
+/// Distros whose X11 libraries were found, or installed, this session.
+static X11_READY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether `distro`'s X11 libraries are known to be there (see
+/// [x11_setup_args]).
+pub fn x11_ready(distro: &str) -> bool {
+    X11_READY
+        .lock()
+        .is_ok_and(|r| r.iter().any(|d| d.eq_ignore_ascii_case(distro)))
+}
+
+pub fn set_x11_ready(distro: &str) {
+    if let Ok(mut ready) = X11_READY.lock()
+        && !ready.iter().any(|d| d.eq_ignore_ascii_case(distro))
+    {
+        ready.push(distro.to_owned());
+    }
+}
+
+/// Installs, as root, the X11 client libraries GUI programs load (winit's
+/// and GL's among them) if any are missing. WSLg serves the display.
+const X11_SETUP: &str = r#"
+missing=
+for lib in libX11.so.6 libXcursor.so.1 libXrandr.so.2 libXi.so.6 libxkbcommon-x11.so.0 libGL.so.1 libEGL.so.1; do
+    found=
+    for f in /usr/lib*/$lib /usr/lib/*/$lib /lib*/$lib /lib/*/$lib; do
+        [ -e "$f" ] && found=1 && break
+    done
+    [ -n "$found" ] || missing="$missing $lib"
+done
+[ -n "$DISPLAY" ] || echo "No X server here (WSLg is off, or this is WSL 1): GUI programs won't open" >&2
+[ -z "$missing" ] && exit 0
+
+echo "Installing X11 libraries, for:$missing"
+if command -v apt-get >/dev/null; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update && apt-get install -y libx11-6 libxcursor1 libxrandr2 libxi6 libxkbcommon-x11-0 libgl1 libegl1
+elif command -v dnf >/dev/null; then
+    dnf install -y libX11 libXcursor libXrandr libXi libxkbcommon-x11 mesa-libGL mesa-libEGL
+elif command -v zypper >/dev/null; then
+    zypper --non-interactive install libX11-6 libXcursor1 libXrandr2 libXi6 libxkbcommon-x11-0 Mesa-libGL1 Mesa-libEGL1
+elif command -v pacman >/dev/null; then
+    pacman -Sy --noconfirm --needed libx11 libxcursor libxrandr libxi libxkbcommon-x11 mesa
+elif command -v apk >/dev/null; then
+    apk add libx11 libxcursor libxrandr libxi libxkbcommon mesa-gl mesa-egl
+else
+    echo "No package manager found to install them with" >&2
+    exit 1
+fi
+"#;
+
+/// The `wsl.exe` arguments that set up X11 in `distro` (see [X11_SETUP]).
+/// As root, so no password's asked for.
+pub fn x11_setup_args(distro: &str) -> Vec<String> {
+    let args = [
+        "-d", distro, "-u", "root", "--cd", "/", "-e", "sh", "-c", X11_SETUP,
     ];
 
     args.map(str::to_owned).to_vec()

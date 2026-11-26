@@ -114,6 +114,8 @@ impl ProcessReader {
                 readings.push(Reading {
                     pid,
                     started: counters.create_time as u64,
+                    // `InheritedFromUniqueProcessId`.
+                    parent: entry.Reserved2 as usize as u32,
                     name: String::from_utf16_lossy(name),
                     // These count in units of 100 ns.
                     cpu_ns: ticks.saturating_mul(100),

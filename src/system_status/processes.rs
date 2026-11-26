@@ -46,10 +46,13 @@ pub(super) const HALF_HOUR: Window = Window {
 };
 
 /// One process, as read from the OS at one sample.
-pub(super) struct Reading {
+pub(crate) struct Reading {
     pub pid: u32,
     /// When it started, in any unit: tells a reused pid from its last owner.
     pub started: u64,
+    /// The process that started it. Its id may since have been reused, by
+    /// one started later.
+    pub parent: u32,
     pub name: String,
     /// CPU time it has used since it started, over all its threads.
     pub cpu_ns: u64,
@@ -164,6 +167,34 @@ impl Recent {
     }
 }
 
+/// Each process's total CPU time at the last sample, to tell what it's used
+/// since.
+#[derive(Default)]
+pub(crate) struct CpuSince {
+    last: HashMap<(u32, u64), u64>,
+    /// The next sample's [Self::last], kept to reuse its allocation.
+    next: HashMap<(u32, u64), u64>,
+}
+
+impl CpuSince {
+    /// Nanoseconds of CPU time `reading` used since the last sample.
+    pub(crate) fn add(&mut self, reading: &Reading) -> u64 {
+        let key = (reading.pid, reading.started);
+        // One not seen before started since the last sample, so all the CPU
+        // time it's used falls in this interval.
+        let before = self.last.get(&key).copied().unwrap_or(0);
+        self.next.insert(key, reading.cpu_ns);
+
+        reading.cpu_ns.saturating_sub(before)
+    }
+
+    /// Call once a sample's readings are all added.
+    pub(crate) fn finish(&mut self) {
+        mem::swap(&mut self.last, &mut self.next);
+        self.next.clear();
+    }
+}
+
 /// A program's processes, added up at the current sample.
 #[derive(Clone, Copy, Default)]
 struct Tick {
@@ -196,10 +227,7 @@ impl History {
 #[derive(Default)]
 pub(super) struct Tracker {
     histories: HashMap<Arc<str>, History>,
-    /// Each process's total CPU time at the last sample.
-    cpu_times: HashMap<(u32, u64), u64>,
-    /// The next sample's [Self::cpu_times], kept to reuse its allocation.
-    next_cpu_times: HashMap<(u32, u64), u64>,
+    cpu: CpuSince,
     last: Option<Instant>,
     recorded: Duration,
 }
@@ -236,22 +264,15 @@ impl Tracker {
             let Some(history) = self.histories.get_mut(name) else {
                 continue;
             };
-            let key = (reading.pid, reading.started);
-            // One not seen before started since the last sample, so all the
-            // CPU time it's used falls in this interval.
-            let before = self.cpu_times.get(&key).copied().unwrap_or(0);
-            self.next_cpu_times.insert(key, reading.cpu_ns);
+            let used = self.cpu.add(reading);
 
             let tick = &mut history.tick;
             tick.instances += 1;
-            tick.cpu_ns = tick
-                .cpu_ns
-                .saturating_add(reading.cpu_ns.saturating_sub(before));
+            tick.cpu_ns = tick.cpu_ns.saturating_add(used);
             tick.memory = tick.memory.saturating_add(reading.memory);
         }
 
-        mem::swap(&mut self.cpu_times, &mut self.next_cpu_times);
-        self.next_cpu_times.clear();
+        self.cpu.finish();
 
         let seconds = elapsed.map_or(0., |elapsed| elapsed.as_secs_f64());
         self.recorded += elapsed.unwrap_or_default();
@@ -371,16 +392,21 @@ impl Table {
         // Stable, and the rows come by name, so ties stay in name order.
         if let Sort::Usage(period) = self.sort {
             self.shown.sort_by(|&a, &b| {
-                match (
+                highest_first(
                     figures(&rows[a])[period as usize],
                     figures(&rows[b])[period as usize],
-                ) {
-                    (Some(a), Some(b)) => b.total_cmp(&a),
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
-                    (None, None) => Ordering::Equal,
-                }
+                )
             });
         }
+    }
+}
+
+/// Orders figures highest first, then those not measured.
+pub(crate) fn highest_first(a: Option<f32>, b: Option<f32>) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => b.total_cmp(&a),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
     }
 }

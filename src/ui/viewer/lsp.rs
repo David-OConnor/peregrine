@@ -29,7 +29,7 @@ use egui::{
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use serde_json::json;
 
-use super::{
+use crate::viewer::lsp::{
     DocLsp, Edit, apply,
     process::{Kind, Reply, lock},
     protocol::{self, CompletionItem, Lines},
@@ -46,7 +46,7 @@ const LIST_WIDTH: f32 = 460.;
 
 /// The popup for the code under the pointer, or at the caret.
 #[derive(Default)]
-pub(super) struct Hover {
+pub(crate) struct Hover {
     /// Where the pointer was last frame.
     pointer: Option<Pos2>,
     /// The char it rests on, and since when.
@@ -57,7 +57,7 @@ pub(super) struct Hover {
 }
 
 impl Hover {
-    pub(super) fn request(&self) -> Option<i64> {
+    pub(crate) fn request(&self) -> Option<i64> {
         self.request
     }
 }
@@ -78,7 +78,7 @@ struct Shown {
 }
 
 /// The completion list.
-pub(super) struct Completion {
+pub(crate) struct Completion {
     /// The request out for it, and the text it's about.
     request: Option<(i64, Arc<str>)>,
     /// The text `items` are for.
@@ -105,7 +105,7 @@ pub(super) struct Completion {
 }
 
 impl Completion {
-    pub(super) fn request(&self) -> Option<i64> {
+    pub(crate) fn request(&self) -> Option<i64> {
         self.request.as_ref().map(|(id, _)| *id)
     }
 
@@ -239,7 +239,7 @@ fn char_under(galley: &Galley, pos: Pos2) -> Option<usize> {
 }
 
 /// The color problems of `severity` are drawn in.
-pub(in crate::viewer) fn severity_color(visuals: &Visuals, severity: u8) -> Color32 {
+pub(super) fn severity_color(visuals: &Visuals, severity: u8) -> Color32 {
     match severity {
         1 => visuals.error_fg_color,
         2 => visuals.warn_fg_color,
@@ -267,7 +267,7 @@ impl DocLsp {
     /// editor's, with its caret at `caret`; `spaces` is how many spaces Tab
     /// indents by, `None` for a tab. Returns what changed in `text`, or
     /// where the caret goes.
-    pub(in crate::viewer) fn before(
+    pub(super) fn before(
         &mut self,
         ui: &Ui,
         text: &mut String,
@@ -406,7 +406,7 @@ impl DocLsp {
     /// After the editor's text box is drawn, in its scroll area: follow
     /// edits, draw the problems, and watch the pointer. `text` is the text
     /// laid out.
-    pub(in crate::viewer) fn after(&mut self, ui: &Ui, output: &TextEditOutput, text: &Arc<str>) {
+    pub(super) fn after(&mut self, ui: &Ui, output: &TextEditOutput, text: &Arc<str>) {
         let changed = !Arc::ptr_eq(&self.text, text);
         self.track(text);
 
@@ -822,7 +822,7 @@ impl DocLsp {
     /// Escape, while the popup or the completion list is up: close it.
     /// Returns whether it did, for the editor to take back the focus egui
     /// gave up on Escape. Call before anything else takes Escape.
-    pub(in crate::viewer) fn take_escape(&mut self, ui: &Ui) -> bool {
+    pub(super) fn take_escape(&mut self, ui: &Ui) -> bool {
         let up = self
             .completion
             .as_ref()
@@ -839,12 +839,7 @@ impl DocLsp {
     /// The completion list and the popup, over the text. Call after
     /// drawing the text box. `doc` is the tab's id. `cache` renders the
     /// docs; it's made the first time there are any.
-    pub(in crate::viewer) fn popups(
-        &mut self,
-        ctx: &Context,
-        doc: Id,
-        cache: &mut Option<CommonMarkCache>,
-    ) {
+    pub(super) fn popups(&mut self, ctx: &Context, doc: Id, cache: &mut Option<CommonMarkCache>) {
         self.completion_list(ctx, doc);
         self.hover_popup(ctx, doc, cache);
     }
@@ -950,7 +945,7 @@ impl DocLsp {
 
     /// The server's state, the problem count and any notice, in the
     /// toolbar. Clicking the count goes to the next problem.
-    pub(in crate::viewer) fn toolbar(&mut self, ui: &mut Ui) {
+    pub(super) fn toolbar(&mut self, ui: &mut Ui) {
         let visuals = ui.visuals().clone();
         let server = Arc::clone(&self.server);
         let server = lock(&server);
@@ -1026,7 +1021,7 @@ impl DocLsp {
     }
 
     /// Each line's worst problem's severity, or 0, for the line numbers.
-    pub(in crate::viewer) fn line_marks(&mut self) -> &[u8] {
+    pub(super) fn line_marks(&mut self) -> &[u8] {
         self.marks()
     }
 }

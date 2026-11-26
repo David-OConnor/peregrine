@@ -489,8 +489,8 @@ pub struct State {
     pub folder_size: Option<FolderSize>,
     /// Every selected Files row (see [State::select_file] and co.).
     pub selection: FileSelection,
-    /// What kind of project `browser_dir` is, for the Files panel's project
-    /// rows. Re-detected along with `browser_files`.
+    /// The projects `browser_dir` is in, for the project bar. Re-detected
+    /// along with `browser_files`.
     pub project: Project,
     /// The nearest project containing `browser_dir`, for the Files panel's
     /// Project root button. Re-detected along with `browser_files`.
@@ -1214,13 +1214,17 @@ impl State {
         }
     }
 
-    /// Copy the files on the OS clipboard into the active tab's cwd, or move
+    /// Copy the files on the OS clipboard into the folder `dest`, or move
     /// them if they were cut. Runs in the background; [Self::pump_paste]
-    /// picks up the outcome. Ignored while an earlier paste is still going.
-    /// Names already taken here are asked about first (see [PasteConflict]).
+    /// picks up the outcome. Refused while an earlier paste is still going.
+    /// Names already taken there are asked about first (see [PasteConflict]).
     /// The cwd moves to the top of Recent dirs.
-    pub fn paste_files(&mut self, ctx: &egui::Context) {
+    pub fn paste_files(&mut self, dest: PathBuf, ctx: &egui::Context) {
         if self.file_op_busy() {
+            self.push_out(
+                "paste: wait for the file operation in progress to finish",
+                OutType::StdErr,
+            );
             return;
         }
         match clipboard::get_files() {
@@ -1234,8 +1238,8 @@ impl State {
                     self.ui.clipboard.sys.set(content.clone());
                     self.ui.clipboard.history.record(content);
                 }
-                let dest = self.cwd().to_path_buf();
-                self.touch_recent_dir(&dest);
+                let cwd = self.cwd().to_path_buf();
+                self.touch_recent_dir(&cwd);
                 self.start_paste(srcs, dest, cut, ctx);
             }
             Ok(None) => self.push_out(
@@ -2607,6 +2611,86 @@ impl State {
         }
     }
 
+    /// Run `line` in `dir`, not the tab's, in the active tab, as it would run
+    /// typed there (with `python` its venv's). Not kept in history.
+    pub fn run_in_dir(&mut self, dir: &Path, line: &str) {
+        let Some(ctx) = self.egui_ctx.clone() else {
+            return;
+        };
+
+        // A Windows venv's python is no use in WSL.
+        let local = self.here().is_none().then_some(dir);
+        let line = shell::commands::expand_input(line, None, local).line;
+        let shown = crate::render_with_tilde(dir, self.tab_home().as_deref());
+        self.push_out(format!("{shown}> {line}"), OutType::Prompt);
+        self.start_running(&line, dir, None, &ctx);
+    }
+
+    /// Run `line` in `here`, a dir in a WSL distro, in the active tab, as it
+    /// would run typed in a WSL tab there. X11 is set up in the distro first,
+    /// once a session (see [wsl::x11_setup_args]), for GUI programs.
+    pub fn run_in_wsl(&mut self, here: Here, line: &str) {
+        let i = self.ui.active_tab;
+        if self.running[i].is_some() {
+            self.push_out(
+                "a command is already running in this tab: stop it (Ctrl+C), or use another tab",
+                OutType::StdErr,
+            );
+            return;
+        }
+
+        self.push_out(format!("{}> {line}", here.display()), OutType::Prompt);
+        self.start_wsl_in(i, here, line);
+    }
+
+    /// [Self::run_in_wsl]'s line, run in tab `i`, which is idle.
+    fn start_wsl_in(&mut self, i: usize, here: Here, line: &str) {
+        let Some(ctx) = self.egui_ctx.clone() else {
+            return;
+        };
+
+        let setup = !wsl::x11_ready(&here.distro);
+        let args = if setup {
+            wsl::x11_setup_args(&here.distro)
+        } else {
+            wsl::command_args(&here, line)
+        };
+        let started = RunningCmd::start_wsl(
+            line,
+            &args,
+            &self.cwd[i],
+            self.ui.term_size,
+            &self.ui.out[i],
+            &ctx,
+        );
+        match started {
+            Ok(mut cmd) => {
+                if setup {
+                    cmd.then = Some((here, line.to_owned()));
+                }
+                self.running[i] = Some(cmd);
+            }
+            Err(e) => self.push_out_to(i, format!("wsl: {e}"), OutType::StdErr),
+        }
+    }
+
+    /// Run the Linux program at `path` in `distro`, from its own dir (see
+    /// [Self::run_in_wsl]). Its dir moves to the top of Recent dirs, as for
+    /// a double-click.
+    pub fn run_linux_program(&mut self, path: &Path, distro: &str) {
+        if let Some(dir) = path.parent() {
+            self.touch_recent_dir(dir);
+        }
+
+        match wsl::program_line(path, distro) {
+            Some((here, line)) => self.run_in_wsl(here, &line),
+            None => {
+                let msg = format!("run: {distro} can't reach {}", path.display());
+                self.push_out(msg, OutType::StdErr);
+            }
+        }
+    }
+
     /// The command running in the active tab, if any.
     pub fn running_here_mut(&mut self) -> Option<&mut RunningCmd> {
         self.running[self.ui.active_tab].as_mut()
@@ -2666,9 +2750,24 @@ impl State {
             }) else {
                 continue;
             };
-            let Some(cmd) = self.running[i].take() else {
+            let Some(mut cmd) = self.running[i].take() else {
                 continue;
             };
+
+            // X11's set up, or failed to be: run the program anyway, as one
+            // that needs no display still can.
+            if let Some((here, line)) = cmd.then.take()
+                && !cmd.stopped()
+            {
+                if success {
+                    wsl::set_x11_ready(&here.distro);
+                } else {
+                    let msg = format!("Couldn't set up X11 in {}", here.distro);
+                    self.push_out_to(i, msg, OutType::StdErr);
+                }
+                self.start_wsl_in(i, here, &line);
+                continue;
+            }
 
             // A successful clone from a full URL saves the URL's root, so later
             // clones from the same place need only the repo name. Only on

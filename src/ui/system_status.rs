@@ -31,21 +31,21 @@ const SECTION_SPACING: f32 = 10.; // 2x of these plus a horizontal line
 const PROCESS_LIST_MAX_HEIGHT: f32 = 280.;
 
 /// What sets the CPU and Memory Processes lists apart.
-struct Measure {
+pub(super) struct Measure {
     id: &'static str,
     figures: fn(&Row) -> &Figures,
-    text: fn(f32) -> String,
-    now_hint: &'static str,
+    pub(super) text: fn(f32) -> String,
+    pub(super) now_hint: &'static str,
 }
 
-const CPU: Measure = Measure {
+pub(super) const CPU: Measure = Measure {
     id: "cpu_processes",
     figures: |row| &row.cpu,
     text: |percent| format!("{percent:.1}%"),
     now_hint: "Share of the whole machine's CPU, since the last reading",
 };
 
-const MEMORY: Measure = Measure {
+pub(super) const MEMORY: Measure = Measure {
     id: "memory_processes",
     figures: |row| &row.memory,
     text: |bytes| short_bytes(bytes as u64),
@@ -349,12 +349,7 @@ fn process_rows(
     sampled_at: Instant,
     measure: &Measure,
 ) {
-    // Tall enough for a heading's button, at any GUI font size.
-    let row_height = ui
-        .spacing()
-        .interact_size
-        .y
-        .max(ui.text_style_height(&TextStyle::Button) + 2. * ui.spacing().button_padding.y);
+    let row_height = heading_height(ui);
     let figures_width = chars_width(ui, TextStyle::Body, 6.5);
     let heading = |period| match period {
         Period::Now => ("Now", measure.now_hint),
@@ -375,7 +370,9 @@ fn process_rows(
         .header(row_height, |mut header| {
             header.col(|ui| {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    sort_button(ui, table, Sort::Name, "Name", "Sort by name");
+                    if sort_button(ui, &mut table.sort, Sort::Name, "Name", "Sort by name") {
+                        table.invalidate();
+                    }
                 });
             });
 
@@ -383,7 +380,9 @@ fn process_rows(
                 let (label, hint) = heading(period);
 
                 header.col(|ui| {
-                    sort_button(ui, table, Sort::Usage(period), label, hint);
+                    if sort_button(ui, &mut table.sort, Sort::Usage(period), label, hint) {
+                        table.invalidate();
+                    }
                 });
             }
         })
@@ -425,8 +424,24 @@ fn process_rows(
         });
 }
 
-fn sort_button(ui: &mut Ui, table: &mut Table, sort: Sort, label: &str, hint: &str) {
-    let selected = table.sort == sort;
+/// A table heading's row height: tall enough for its [sort_button], at any GUI
+/// font size.
+pub(super) fn heading_height(ui: &Ui) -> f32 {
+    ui.spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&TextStyle::Button) + 2. * ui.spacing().button_padding.y)
+}
+
+/// A column heading that sorts by `sort`. True when it sets `current`.
+pub(super) fn sort_button<S: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: &mut S,
+    sort: S,
+    label: &str,
+    hint: &str,
+) -> bool {
+    let selected = *current == sort;
 
     if ui
         .add(Button::selectable(selected, label))
@@ -434,9 +449,11 @@ fn sort_button(ui: &mut Ui, table: &mut Table, sort: Sort, label: &str, hint: &s
         .clicked()
         && !selected
     {
-        table.sort = sort;
-        table.invalidate();
+        *current = sort;
+        return true;
     }
+
+    false
 }
 
 fn process_tooltip(ui: &mut Ui, process: &Row) {

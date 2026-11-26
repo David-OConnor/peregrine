@@ -1,20 +1,28 @@
 //! The project bar a group of buttons
 //! for each kind of project the active tab's dir is (see [project::Project]).
 
+use std::path::Path;
+
 use egui::{
     Align, Button, Color32, EventFilter, Frame, Id, IntoAtoms, Key, KeyboardShortcut, Layout,
-    Modifiers, OpenUrl, Popup, RichText, TextEdit, TextStyle, Ui,
+    Modifiers, OpenUrl, Popup, RichText, SetOpenCommand, TextEdit, TextStyle, Ui,
     text::{CCursor, CCursorRange},
 };
 
-use crate::{OutType, project, state::State, submit_command, ui, ui::terminal};
+use crate::{
+    OutType, project,
+    state::State,
+    submit_command, ui,
+    ui::{tabs, terminal},
+    wsl::{self, Here},
+};
 
 /// Clicks the Run button (see [run_button]) from anywhere in the window, as
 /// in JetBrains IDEs. Cargo's, if Python's is shown too.
 pub const RUN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::F10);
 
 /// The Cargo group's buttons after Run (see [run_button]), and the line each
-/// runs.
+/// runs. The [CARGO_WSL_BUTTONS] follow the first.
 const CARGO_BUTTONS: [(&str, &str); 6] = [
     ("Run rel", "cargo run --release"),
     ("Build", "cargo build"),
@@ -22,6 +30,13 @@ const CARGO_BUTTONS: [(&str, &str); 6] = [
     ("Test", "cargo test"),
     ("Fmt", "cargo +nightly fmt"),
     ("Clippy", "cargo clippy"),
+];
+
+/// The Cargo group's buttons that run in a WSL distro, on Windows, outside
+/// WSL tabs (see [wsl_button]), and the line each runs.
+const CARGO_WSL_BUTTONS: [(&str, &str); 2] = [
+    ("Run dev WSL", "cargo run"),
+    ("Run WSL", "cargo run --release"),
 ];
 
 pub(super) const BUSY: &str = "A command is already running in this tab: stop it first (Ctrl+C)";
@@ -99,12 +114,14 @@ fn tinted_group(ui: &mut Ui, tint: Tint, add_contents: impl FnOnce(&mut Ui)) {
 /// Right-aligned in the rest of `ui`'s row: Git while the dir's in a repo (as
 /// the prompt's branch shows), with a button for each branch active lately
 /// (see [project::Branches::recent]) and one opening the repo's web page (see
-/// [web_button]), Cargo, Python, each on a band of its brand's
-/// color (see [tinted_group]). Each button runs its line as if typed, so
-/// it's echoed, kept in history, and runs in the background like any other,
-/// with `python` the venv's. Not while connected over SSH, where typed lines
-/// go to the remote, and disabled while a command's already running in this
-/// tab.
+/// [web_button]), Cargo and Python while it's in such a project (see
+/// [project::Project]), each on a band of its brand's color (see
+/// [tinted_group]). Each button runs its line as if typed, so it's echoed,
+/// kept in history, and runs in the background like any other. Python's run
+/// in the project's root, with `python` the venv's; from below it, they're
+/// not kept in history (see [State::run_in_dir]). Not while connected over
+/// SSH, where typed lines go to the remote, and disabled while a command's
+/// already running in this tab.
 pub(super) fn project_bar(state: &mut State, ui: &mut Ui) {
     let width = ui
         .with_layout(Layout::right_to_left(Align::Center), |ui| groups(state, ui))
@@ -124,39 +141,58 @@ pub(super) fn project_bar(state: &mut State, ui: &mut Ui) {
 /// each button in it is added in reverse.
 fn groups(state: &mut State, ui: &mut Ui) {
     let branch = state.branch[state.ui.active_tab].clone();
-    let proj = state.project;
-    if state.is_remote() || (branch.is_none() && !proj.cargo && !proj.python) {
+    let proj = state.project.clone();
+    if state.is_remote() || (branch.is_none() && proj.cargo.is_none() && proj.python.is_none()) {
         return;
     }
 
     let idle = state.running_here().is_none();
     let dir = state.cwd().to_path_buf();
+    let wsl_buttons = state.here().is_none() && tabs::wsl_installed();
     // The line to run, or why there's none.
     let mut line: Option<Result<String, String>> = None;
+    // Where `line` runs, if not here. Cargo and Git find the root themselves.
+    let mut line_dir: Option<&Path> = None;
+    // A line to run in a WSL distro, and that distro.
+    let mut wsl_line: Option<(&str, String)> = None;
     let mut stop = false;
 
-    if proj.python {
+    if let Some(root) = &proj.python {
         tinted_group(ui, PYTHON_TINT, |ui| {
-            let black_hover = "Format every Python file here with black";
+            let black_hover = "Format every Python file in the project with black";
             if cmd_button(ui, idle, "Black", black_hover) {
-                line = Some(Ok(project::python_black(&dir).to_owned()));
+                line = Some(Ok(project::python_black(root).to_owned()));
+                line_dir = Some(root.as_path());
             }
             let run_hover =
                 "Run this Python application. Uses `uv` and/or the included venv, if available.";
-            if run_button(ui, idle, run_hover, !proj.cargo, &mut stop) {
-                line = Some(project::python_run(&dir));
+            if run_button(ui, idle, run_hover, proj.cargo.is_none(), &mut stop) {
+                line = Some(project::python_run(root));
+                line_dir = Some(root.as_path());
             }
             ui.strong("Python:");
         });
     }
 
-    if proj.cargo {
+    if proj.cargo.is_some() {
         tinted_group(ui, CARGO_TINT, |ui| {
-            for &(label, cmd) in CARGO_BUTTONS.iter().rev() {
+            let (first, rest) = CARGO_BUTTONS.split_at(1);
+            let mut button = |ui: &mut Ui, (label, cmd): (&str, &str)| {
                 if cmd_button(ui, idle, label, cmd) {
                     line = Some(Ok(cmd.to_owned()));
                 }
+            };
+            for &b in rest.iter().rev() {
+                button(ui, b);
             }
+            if wsl_buttons {
+                for &(label, cmd) in CARGO_WSL_BUTTONS.iter().rev() {
+                    if let Some(distro) = wsl_button(ui, idle, label, cmd) {
+                        wsl_line = Some((cmd, distro));
+                    }
+                }
+            }
+            button(ui, first[0]);
 
             if run_button(ui, idle, "cargo run", true, &mut stop) {
                 line = Some(Ok("cargo run".to_owned()));
@@ -251,10 +287,46 @@ fn groups(state: &mut State, ui: &mut Ui) {
         state.stop_running();
     }
     match line {
-        Some(Ok(line)) => submit_command(state, &line),
+        Some(Ok(line)) => match line_dir {
+            Some(root) if root != dir => state.run_in_dir(root, &line),
+            _ => submit_command(state, &line),
+        },
         Some(Err(e)) => state.push_out(e, OutType::StdErr),
         None => {}
     }
+    if let Some((cmd, distro)) = wsl_line {
+        match Here::of(&dir, Some(&distro)) {
+            Some(here) => state.run_in_wsl(here, cmd),
+            None => {
+                let msg = format!("{distro} can't reach {}", dir.display());
+                state.push_out(msg, OutType::StdErr);
+            }
+        }
+    }
+}
+
+/// A Cargo group button that runs `cmd` in a WSL distro, picked from a menu
+/// it opens at the pointer. Returns the distro picked.
+fn wsl_button(ui: &mut Ui, idle: bool, label: &str, cmd: &str) -> Option<String> {
+    let resp = ui
+        .add_enabled(idle, Button::new(label))
+        .on_hover_text(format!("{cmd}, in a WSL distro"))
+        .on_disabled_hover_text(BUSY);
+    let mut picked = None;
+
+    Popup::menu(&resp)
+        .open_memory(resp.clicked().then_some(SetOpenCommand::Bool(true)))
+        .at_pointer_fixed()
+        .show(|ui| {
+            // Read afresh, so a distro installed meanwhile shows up.
+            for d in wsl::distros() {
+                if ui.button(&d.name).clicked() {
+                    picked = Some(d.name);
+                }
+            }
+        });
+
+    picked
 }
 
 /// The most branches [branch_box] lists under itself.

@@ -29,7 +29,7 @@ pub enum Details<'a> {
     /// For the user, who opens and closes them. Whether each is open is
     /// recorded here, by its index.
     Shown(&'a mut Vec<bool>),
-    /// For the viewer's find (see `crate::viewer::search`): open or closed as
+    /// For the viewer's find (see `crate::ui::viewer::search`): open or closed as
     /// recorded by a [Details::Shown] pass, at once rather than animated.
     Measured(&'a [bool]),
 }

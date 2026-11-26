@@ -36,7 +36,7 @@ const OFFSCREEN: Pos2 = pos2(-50_000., 0.);
 
 /// One viewer tab's find bar and its matches.
 #[derive(Default)]
-pub(super) struct Search {
+pub(crate) struct Search {
     query: String,
     case_sensitive: bool,
     /// Skip spaces, underscores and dashes, so `foo bar` finds `foo_bar`,

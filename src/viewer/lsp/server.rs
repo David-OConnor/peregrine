@@ -28,7 +28,7 @@ enum State {
 }
 
 /// The problems a server last published for a file.
-pub(super) struct Published {
+pub(crate) struct Published {
     /// Unique to this publication, to notice a new one.
     pub generation: u64,
     /// The document version they're for, if the server said.
@@ -37,7 +37,7 @@ pub(super) struct Published {
 }
 
 /// What the toolbar says about a server.
-pub(super) enum Health<'a> {
+pub(crate) enum Health<'a> {
     Starting,
     Ready,
     /// Working on something, such as indexing, described.
@@ -46,7 +46,7 @@ pub(super) enum Health<'a> {
     Stopped(&'a str),
 }
 
-pub(super) struct Server {
+pub(crate) struct Server {
     /// The [super::Config] it serves.
     pub config: &'static str,
     /// Its program's name, such as `rust-analyzer`.

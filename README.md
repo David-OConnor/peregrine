@@ -104,6 +104,10 @@ An advanced clipboard, which stores multiple items. Its top item is synchronized
 A quick and dirty text editor for one-off notes. Can be saved to file.
 
 
+### Applications
+At a glance, view running GUI applications. See their CPU and memory use, and click one to bring it to the front.
+
+
 ## System path editor
 A convenient interface to edit items in your OS's system *PATH* environment variable. On Linux, this updates .bashrc, so it persists through reboots.
 
@@ -115,6 +119,9 @@ A convenient interface to edit items in your OS's system *PATH* environment vari
 
 Logging in uses your SSH keys (from an SSH agent, or `~/.ssh/id_*` without a passphrase), or a password saved in the OS keyring via the Remote panel. When a password is needed, the Remote panel's form opens for it.
 
+
+## WSL integrations
+Can launch WSL tabss. Smooths over launching WSL applications. Can launch any executable with WSL from the file browser, in either a WSL or non-WSL tab. This includes CLI, and GUI applications using X-11.
 
 
 ## Shortcuts and integrations

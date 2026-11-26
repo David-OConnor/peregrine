@@ -14,7 +14,7 @@ use serde_json::Value;
 /// units, but a server can pick another at start-up. UTF-32 counts chars,
 /// as the editor does, so it's offered first.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) enum Encoding {
+pub(crate) enum Encoding {
     Utf8,
     #[default]
     Utf16,
@@ -40,19 +40,19 @@ impl Encoding {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
-pub(super) struct Position {
+pub(crate) struct Position {
     pub line: u32,
     pub character: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
-pub(super) struct Range {
+pub(crate) struct Range {
     pub start: Position,
     pub end: Position,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub(super) struct Diagnostic {
+pub(crate) struct Diagnostic {
     pub range: Range,
     /// 1 error, 2 warning, 3 information, 4 hint. Errors when missing.
     pub severity: Option<u8>,
@@ -81,7 +81,7 @@ impl Diagnostic {
 }
 
 #[derive(Deserialize)]
-pub(super) struct PublishDiagnostics {
+pub(crate) struct PublishDiagnostics {
     pub uri: String,
     /// The version of the document they're for, if the server says.
     pub version: Option<i32>,
@@ -90,14 +90,14 @@ pub(super) struct PublishDiagnostics {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct TextEdit {
+pub(crate) struct TextEdit {
     pub range: Range,
     pub new_text: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct CompletionItem {
+pub(crate) struct CompletionItem {
     pub label: String,
     pub label_details: Option<LabelDetails>,
     /// Shown greyed after the label, e.g. a function's signature.
@@ -114,7 +114,7 @@ pub(super) struct CompletionItem {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-pub(super) struct LabelDetails {
+pub(crate) struct LabelDetails {
     pub detail: Option<String>,
     pub description: Option<String>,
 }
@@ -122,7 +122,7 @@ pub(super) struct LabelDetails {
 /// A completion's `TextEdit`, or its `InsertReplaceEdit`, read as one.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct CompletionEdit {
+pub(crate) struct CompletionEdit {
     pub new_text: String,
     range: Option<Range>,
     insert: Option<Range>,
@@ -147,14 +147,14 @@ impl CompletionItem {
 
 /// Where a definition is.
 #[derive(Clone, Debug)]
-pub(super) struct Location {
+pub(crate) struct Location {
     pub path: PathBuf,
     pub at: Position,
 }
 
 /// What a server can do, from its `initialize` reply.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Capabilities {
+pub(crate) struct Capabilities {
     pub encoding: Encoding,
     pub hover: bool,
     pub definition: bool,
@@ -197,7 +197,7 @@ impl Capabilities {
 
 /// A hover reply's contents as Markdown, or `None` if it has none. LSP
 /// allows Markdown, plain text, or the older `MarkedString`s, in a list.
-pub(super) fn hover_markdown(result: &Value) -> Option<String> {
+pub(crate) fn hover_markdown(result: &Value) -> Option<String> {
     fn marked(value: &Value) -> String {
         match value {
             Value::String(text) => text.clone(),
@@ -229,7 +229,7 @@ pub(super) fn hover_markdown(result: &Value) -> Option<String> {
 
 /// A definition reply's places: a `Location`, a list of them, or of
 /// `LocationLink`s.
-pub(super) fn locations(result: Value) -> Vec<Location> {
+pub(crate) fn locations(result: Value) -> Vec<Location> {
     let items = match result {
         Value::Array(items) => items,
         Value::Null => Vec::new(),
@@ -256,7 +256,7 @@ pub(super) fn locations(result: Value) -> Vec<Location> {
 
 /// A completion reply's items, and whether typing more should ask again
 /// rather than narrow these down. Items that don't parse are left out.
-pub(super) fn completions(result: Value) -> (Vec<CompletionItem>, bool) {
+pub(crate) fn completions(result: Value) -> (Vec<CompletionItem>, bool) {
     let (items, incomplete) = match result {
         Value::Array(items) => (items, false),
         Value::Object(mut list) => {
@@ -279,7 +279,7 @@ pub(super) fn completions(result: Value) -> (Vec<CompletionItem>, bool) {
 }
 
 /// A formatting reply's edits.
-pub(super) fn edits(result: Value) -> Vec<TextEdit> {
+pub(crate) fn edits(result: Value) -> Vec<TextEdit> {
     match result {
         Value::Array(edits) => edits
             .into_iter()
@@ -291,7 +291,7 @@ pub(super) fn edits(result: Value) -> Vec<TextEdit> {
 
 /// Where each line of a text starts, in bytes and in chars, for converting
 /// between the editor's char indices and LSP positions.
-pub(super) struct Lines {
+pub(crate) struct Lines {
     bytes: Vec<usize>,
     chars: Vec<usize>,
     len: usize,
@@ -364,7 +364,7 @@ impl Lines {
 }
 
 /// The `file:` URI of `path`: `file:///C:/a%20b.rs` on Windows.
-pub(super) fn path_to_uri(path: &Path) -> String {
+pub(crate) fn path_to_uri(path: &Path) -> String {
     let path = path.to_string_lossy().replace('\\', "/");
     let path = match path.strip_prefix("//") {
         // A UNC path's server is the URI's host.
@@ -385,7 +385,7 @@ pub(super) fn path_to_uri(path: &Path) -> String {
 
 /// The path of a `file:` URI, however the server spelled it (VS Code's
 /// `file:///c%3A/...` as well as `file:///C:/...`).
-pub(super) fn uri_to_path(uri: &str) -> Option<PathBuf> {
+pub(crate) fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let mut bytes = Vec::with_capacity(rest.len());
     let mut iter = rest.bytes();
@@ -416,7 +416,7 @@ pub(super) fn uri_to_path(uri: &str) -> Option<PathBuf> {
 
 /// `path` as a key that matches however a server spells it: Windows paths
 /// ignore case.
-pub(super) fn path_key(path: &Path) -> String {
+pub(crate) fn path_key(path: &Path) -> String {
     let key = path.to_string_lossy();
     if cfg!(windows) {
         key.replace('/', "\\").to_lowercase()
@@ -429,7 +429,7 @@ pub(super) fn path_key(path: &Path) -> String {
 /// each placeholder's default, and the chars of it to select: the first
 /// tab stop's placeholder (empty for a bare `$1`), else where `$0` is.
 /// `None` if it has neither: the caret goes at the end.
-pub(super) fn strip_snippet(snippet: &str) -> (String, Option<std::ops::Range<usize>>) {
+pub(crate) fn strip_snippet(snippet: &str) -> (String, Option<std::ops::Range<usize>>) {
     fn number(chars: &mut std::iter::Peekable<std::str::Chars>) -> u32 {
         let mut n = 0;
         while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {

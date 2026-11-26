@@ -50,13 +50,39 @@ use windows_sys::Win32::{
             DI_NORMAL, DestroyIcon, DrawIconEx, EnumChildWindows, EnumWindows, GCLP_HICON,
             GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetShellWindow, GetWindow,
             GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON,
-            ICON_BIG, ICON_SMALL2, IDI_APPLICATION, IsWindowVisible, LoadIconW, SMTO_ABORTIFHUNG,
-            SendMessageTimeoutW, WM_GETICON, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            ICON_BIG, ICON_SMALL2, IDI_APPLICATION, IsIconic, IsWindow, IsWindowVisible, LoadIconW,
+            SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+            WM_GETICON, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         },
     },
 };
 
-use super::{Application, ICON_PIXELS, RunningApps};
+use super::{Application, ICON_PIXELS, Owner, RunningApps};
+
+/// A top-level window's `HWND`, as an integer so snapshots can cross threads.
+pub(super) type Target = usize;
+
+/// Restores and focuses the frontmost of an app's `windows` still open.
+pub(super) fn activate(windows: &[Target]) -> Result<(), String> {
+    let hwnd = windows
+        .iter()
+        .map(|&window| window as HWND)
+        .find(|&hwnd| unsafe { IsWindow(hwnd) } != 0)
+        .ok_or("The application's windows have closed.")?;
+
+    // Allowed: we're the foreground process, as the user just clicked us.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+
+        if SetForegroundWindow(hwnd) == 0 {
+            return Err("Windows didn't bring the application to the front.".into());
+        }
+    }
+
+    Ok(())
+}
 
 pub(super) fn collect(apps: &mut RunningApps<'_>) -> Result<Option<&'static str>, String> {
     // The sampler runs on its own thread. Shell queries on it need a COM apartment.
@@ -69,6 +95,12 @@ pub(super) fn collect(apps: &mut RunningApps<'_>) -> Result<Option<&'static str>
         }
     }
     let _apartment = Apartment;
+
+    // Explorer: the apps launched from the taskbar and desktop aren't its.
+    let shell = unsafe { GetShellWindow() };
+    if !shell.is_null() {
+        apps.shell = Some(process_id(shell)).filter(|&pid| pid != 0);
+    }
 
     let mut windows: Vec<HWND> = Vec::new();
     if unsafe {
@@ -116,7 +148,8 @@ pub(super) fn collect(apps: &mut RunningApps<'_>) -> Result<Option<&'static str>
         } else {
             format!("pid:{pid}")
         };
-        apps.add(id, || {
+        // EnumWindows lists top to bottom, so the frontmost comes first.
+        apps.add(id, Some(Owner::Pid(pid)), hwnd as Target, || {
             app_details(hwnd, app_id.as_deref(), path.as_deref(), class)
         });
     }

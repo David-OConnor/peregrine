@@ -33,7 +33,7 @@ const TAIL_LINES: usize = 6;
 
 /// What a request asked for, so the reader can parse its reply.
 #[derive(Clone, Copy)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Initialize,
     Hover,
     Definition,
@@ -44,10 +44,10 @@ pub(super) enum Kind {
 
 /// The requests waiting for a reply, by id. Shared with the reader, which
 /// drops replies whose request is no longer here (cancelled).
-pub(super) type Kinds = Arc<Mutex<HashMap<i64, Kind>>>;
+pub(crate) type Kinds = Arc<Mutex<HashMap<i64, Kind>>>;
 
 /// What the reader hands the UI thread.
-pub(super) enum Event {
+pub(crate) enum Event {
     Initialized(Capabilities),
     InitFailed(String),
     Diagnostics(PublishDiagnostics),
@@ -60,7 +60,7 @@ pub(super) enum Event {
     Exited(String),
 }
 
-pub(super) enum Reply {
+pub(crate) enum Reply {
     Hover(Option<String>),
     Locations(Vec<Location>),
     Completion {
@@ -72,7 +72,7 @@ pub(super) enum Reply {
 }
 
 /// What the reader answers the server's own questions with.
-pub(super) struct Answers {
+pub(crate) struct Answers {
     pub root_uri: String,
     pub root_name: String,
     /// The project's venv interpreter, for Python servers' `pythonPath`.
@@ -80,7 +80,7 @@ pub(super) struct Answers {
 }
 
 /// A running server: where to send messages, and where its events arrive.
-pub(super) struct Link {
+pub(crate) struct Link {
     pub tx: Sender<Vec<u8>>,
     pub rx: Receiver<Event>,
     pub kinds: Kinds,
@@ -88,13 +88,13 @@ pub(super) struct Link {
     _process: Process,
 }
 
-pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Start `program` with `args` in `root`, with its threads. Its events
 /// repaint the window `viewport`.
-pub(super) fn spawn(
+pub(crate) fn spawn(
     program: &Path,
     args: &[String],
     root: &Path,
@@ -159,12 +159,12 @@ pub(super) fn spawn(
 }
 
 /// The JSON of a notification.
-pub(super) fn notification(method: &str, params: Value) -> Vec<u8> {
+pub(crate) fn notification(method: &str, params: Value) -> Vec<u8> {
     encode(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
 }
 
 /// The JSON of a request.
-pub(super) fn request(id: i64, method: &str, params: Value) -> Vec<u8> {
+pub(crate) fn request(id: i64, method: &str, params: Value) -> Vec<u8> {
     encode(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
 }
 
@@ -475,10 +475,10 @@ mod os {
     /// them all when closed, so they don't outlive Peregrine even if it
     /// crashes.
     #[derive(Default)]
-    pub(super) struct Group(Option<OwnedHandle>);
+    pub(crate) struct Group(Option<OwnedHandle>);
 
     impl Group {
-        pub(super) fn new(child: &Child) -> Self {
+        pub(crate) fn new(child: &Child) -> Self {
             // SAFETY: plain calls on handles we own, with a zeroed struct
             // of the size given.
             unsafe {
@@ -501,7 +501,7 @@ mod os {
             }
         }
 
-        pub(super) fn end(self, child: &mut Child) {
+        pub(crate) fn end(self, child: &mut Child) {
             match self.0 {
                 // SAFETY: a job handle we own.
                 Some(job) => unsafe {
@@ -521,14 +521,14 @@ mod os {
 
     /// The server's process group: its id is the server's.
     #[derive(Default)]
-    pub(super) struct Group(Option<i32>);
+    pub(crate) struct Group(Option<i32>);
 
     impl Group {
-        pub(super) fn new(child: &Child) -> Self {
+        pub(crate) fn new(child: &Child) -> Self {
             Self(i32::try_from(child.id()).ok())
         }
 
-        pub(super) fn end(self, child: &mut Child) {
+        pub(crate) fn end(self, child: &mut Child) {
             if let Some(group) = self.0 {
                 // SAFETY: a plain call; the group is the server's own.
                 unsafe { libc::kill(-group, libc::SIGKILL) };
@@ -543,14 +543,14 @@ mod os {
     use std::process::Child;
 
     #[derive(Default)]
-    pub(super) struct Group;
+    pub(crate) struct Group;
 
     impl Group {
-        pub(super) fn new(_: &Child) -> Self {
+        pub(crate) fn new(_: &Child) -> Self {
             Self
         }
 
-        pub(super) fn end(self, child: &mut Child) {
+        pub(crate) fn end(self, child: &mut Child) {
             let _ = child.kill();
         }
     }

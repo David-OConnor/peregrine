@@ -9,11 +9,12 @@ use super::{CoreTimes, CpuTimes, Disk, Gpu, Hardware, Memory, Volume, processes:
 
 pub const PROCESS_MEMORY: &str = "Physical footprint, as Activity Monitor shows";
 
-/// Keeps each process's name, so it needs looking up once.
+/// Keeps each process's name and parent, so they need looking up once. A kept
+/// parent can be stale only once it's exited, which [Reading::parent] allows.
 #[derive(Default)]
 pub struct ProcessReader {
     pids: Vec<c_int>,
-    names: HashMap<(u32, u64), String>,
+    names: HashMap<(u32, u64), (String, u32)>,
 }
 
 impl ProcessReader {
@@ -61,11 +62,15 @@ impl ProcessReader {
             // SAFETY: successful proc_pid_rusage initialized the structure.
             let info = unsafe { info.assume_init() };
             let key = (pid as u32, info.ri_proc_start_abstime);
-            let Some(name) = self.names.remove(&key).or_else(|| process_name(pid)) else {
+            let Some((name, parent)) = self
+                .names
+                .remove(&key)
+                .or_else(|| Some((process_name(pid)?, parent_pid(pid).unwrap_or(0))))
+            else {
                 continue;
             };
 
-            names.insert(key, name.clone());
+            names.insert(key, (name.clone(), parent));
 
             // In Mach time units, which aren't nanoseconds on Apple Silicon.
             let ticks = info.ri_user_time.saturating_add(info.ri_system_time);
@@ -73,6 +78,7 @@ impl ProcessReader {
             readings.push(Reading {
                 pid: key.0,
                 started: key.1,
+                parent,
                 name,
                 cpu_ns: ticks.saturating_mul(u64::from(timebase.numer)) / u64::from(timebase.denom),
                 memory: info.ri_phys_footprint,
@@ -92,6 +98,24 @@ fn process_name(pid: c_int) -> Option<String> {
     let length = usize::try_from(length).ok().filter(|n| *n > 0)?;
 
     Some(String::from_utf8_lossy(&buffer[..length.min(buffer.len())]).into_owned())
+}
+
+fn parent_pid(pid: c_int) -> Option<u32> {
+    let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = size_of::<libc::proc_bsdinfo>() as c_int;
+    // SAFETY: the length passed is the buffer's own.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+
+    // SAFETY: a full write initialized the structure.
+    (written == size).then(|| unsafe { info.assume_init() }.pbi_ppid)
 }
 
 type Object = *const c_void;

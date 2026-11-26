@@ -1,12 +1,44 @@
 use egui::ColorImage;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{
-    NSApplicationActivationPolicy, NSBitmapImageFileType, NSBitmapImageRep, NSRunningApplication,
-    NSWorkspace,
+    NSApplicationActivationOptions, NSApplicationActivationPolicy, NSBitmapImageFileType,
+    NSBitmapImageRep, NSRunningApplication, NSWorkspace,
 };
 use objc2_foundation::NSDictionary;
 
-use super::{Application, RunningApps, raster_icon};
+use super::{Application, Owner, RunningApps, raster_icon};
+
+/// A running app, to bring forward.
+pub(super) struct Target {
+    pid: i32,
+    /// Its `.app`, where it has one.
+    bundle: Option<String>,
+}
+
+pub(super) fn activate(targets: &[Target]) -> Result<(), String> {
+    let target = &targets[0];
+
+    autoreleasepool(|_| {
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(target.pid)
+            .filter(|app| !app.isTerminated())
+            .ok_or("The application has closed.")?;
+
+        // Opening a running app is a Dock click: it comes forward, and
+        // unminimizes a window if none shows.
+        if let Some(bundle) = &target.bundle
+            && shell::quiet_command("open").arg(bundle).spawn().is_ok()
+        {
+            return Ok(());
+        }
+
+        app.unhide();
+        if !app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows) {
+            return Err("macOS didn't bring the application forward.".into());
+        }
+
+        Ok(())
+    })
+}
 
 pub(super) fn collect(apps: &mut RunningApps<'_>) -> Result<Option<&'static str>, String> {
     autoreleasepool(|_| {
@@ -28,7 +60,19 @@ pub(super) fn collect(apps: &mut RunningApps<'_>) -> Result<Option<&'static str>
                 .bundleIdentifier()
                 .or(path)
                 .map_or_else(|| name.clone(), |id| id.to_string());
-            apps.add(id, || Application {
+            let pid = app.processIdentifier();
+            let owner = u32::try_from(pid)
+                .ok()
+                .filter(|&pid| pid != 0)
+                .map(Owner::Pid);
+            let target = Target {
+                pid,
+                bundle: app
+                    .bundleURL()
+                    .and_then(|url| url.path())
+                    .map(|path| path.to_string()),
+            };
+            apps.add(id, owner, target, || Application {
                 name,
                 icon: icon(&app),
             });

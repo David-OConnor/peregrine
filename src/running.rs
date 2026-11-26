@@ -61,6 +61,9 @@ pub struct RunningCmd {
     pub line: String,
     /// A clone URL root to save if the command succeeds (see `util::handle_cmd`).
     pub clone_root: Option<String>,
+    /// What runs once this is done, unless stopped: a line in a distro this
+    /// set X11 up in (see [wsl::x11_setup_args]).
+    pub then: Option<(Here, String)>,
     /// Its terminal's screen, whose text is in the tab's output.
     pub term: Term,
     /// Set once Stop ended it, so its exit isn't reported as a failure.
@@ -94,20 +97,50 @@ impl RunningCmd {
         out: &Output,
         ctx: &egui::Context,
     ) -> io::Result<Self> {
-        let wsl_args = wsl.map(|here| wsl::command_args(here, line));
-        let (program, args) = if let Some(a) = &wsl_args {
-            ("wsl.exe", a.iter().map(String::as_str).collect())
-        } else if cfg!(windows) {
+        if let Some(here) = wsl {
+            return Self::start_wsl(line, &wsl::command_args(here, line), dir, size, out, ctx);
+        }
+
+        let (program, args) = if cfg!(windows) {
             ("pwsh", vec!["-NoProfile", "-NoLogo", "-Command", line])
         } else {
             ("sh", vec!["-c", line])
         };
+
+        Self::spawn(line, program, &args, false, dir, size, out, ctx)
+    }
+
+    /// [Self::start] for `wsl.exe` with `args`, showing `line` as what runs.
+    pub fn start_wsl(
+        line: &str,
+        args: &[String],
+        dir: &Path,
+        size: (u16, u16),
+        out: &Output,
+        ctx: &egui::Context,
+    ) -> io::Result<Self> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+        Self::spawn(line, "wsl.exe", &args, true, dir, size, out, ctx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        line: &str,
+        program: &str,
+        args: &[&str],
+        wsl: bool,
+        dir: &Path,
+        size: (u16, u16),
+        out: &Output,
+        ctx: &egui::Context,
+    ) -> io::Result<Self> {
         let (cols, rows) = size;
         let Spawned {
             pty,
             output,
             mut child,
-        } = pty::spawn(program, &args, dir, cols, rows)?;
+        } = pty::spawn(program, args, dir, cols, rows)?;
 
         let (tx, rx) = mpsc::sync_channel(OUTPUT_QUEUE_CHUNKS);
         // Lifecycle messages must not wait behind a full output queue: close
@@ -132,9 +165,10 @@ impl RunningCmd {
         Ok(Self {
             line: line.to_string(),
             clone_root: None,
+            then: None,
             term: Term::new(cols, rows, out),
             stopped: false,
-            wsl: wsl_args.is_some(),
+            wsl,
             pty,
             rx,
             lifecycle,
@@ -211,6 +245,11 @@ impl RunningCmd {
                 }
             }
         }
+    }
+
+    /// Whether Stop ended it.
+    pub fn stopped(&self) -> bool {
+        self.stopped
     }
 
     /// Whether a full-screen program has the terminal, so the pane shows its

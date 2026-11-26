@@ -23,9 +23,7 @@ use crate::{
     path_color, render_with_tilde,
     state::State,
     ui,
-    ui::{
-        dirs, dirs::BOOKMARKED_TEXT, file_browser, file_browser::RowAction, line_edit, terminal,
-    },
+    ui::{dirs, dirs::BOOKMARKED_TEXT, file_browser, file_browser::RowAction, line_edit, terminal},
 };
 
 /// Moves the keyboard to the Deep search box from anywhere in the window,
@@ -61,12 +59,15 @@ const DEEP_SEARCH_DELAY: f64 = 0.3;
 /// into the folder, and middle-clicking a folder opens it in a new tab;
 /// rows drag onto folders: all as in the listing (see
 /// [file_browser::row_action]). The rows in `selected` are highlighted.
+/// `tab_distro` is the tab's WSL distro, if any.
+#[allow(clippy::too_many_arguments)]
 pub fn deep_search_results(
     search: &DeepSearch,
     name_filter: &str,
     selected: &HashSet<PathBuf>,
     bookmarks: &[PathBuf],
     home: Option<&Path>,
+    tab_distro: Option<&str>,
     ui: &mut Ui,
 ) -> Option<RowAction> {
     if let Some(e) = &search.error {
@@ -272,9 +273,12 @@ pub fn deep_search_results(
                     let resp = ui.add(button);
                     // A matching line's row stands for its file. These can't
                     // be renamed in place, so none is the only one selected.
-                    if let Some(a) =
-                        file_browser::row_action(ui, &resp, &hit.path, hit.is_folder, false)
-                    {
+                    let row = file_browser::RowFile {
+                        path: &hit.path,
+                        is_folder: hit.is_folder,
+                        tab_distro,
+                    };
+                    if let Some(a) = file_browser::row_action(ui, &resp, row, false) {
                         action = Some(a);
                     }
                 }

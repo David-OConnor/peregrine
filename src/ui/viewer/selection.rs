@@ -72,7 +72,7 @@ struct Cursor {
 }
 
 #[derive(Default)]
-pub(super) struct Markdown {
+pub(crate) struct Markdown {
     layout: Option<Layout>,
     texts: Vec<TextShape>,
     anchor: Option<Cursor>,

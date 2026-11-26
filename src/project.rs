@@ -1,4 +1,4 @@
-//! The kind of project the active tab's dir holds, and the command lines the
+//! The kinds of project the active tab's dir is in, and the command lines the
 //! project bar's buttons run (see `ui::project_bar`). Git is
 //! told by the tab's branch instead (see `State::branch`), as for the prompt;
 //! the repo's other branches, for the Git group, are read here too (see
@@ -17,24 +17,30 @@ use shell::{quiet_command, venv_python};
 /// regard to case.
 const ENTRY_POINTS: &[&str] = &["run.py", "main.py", "app.py"];
 
-/// What the files in a dir say it's a project of.
-#[derive(Clone, Copy, Default, PartialEq)]
+/// The projects a dir is in: the root of each, the nearest dir up from it
+/// (or it) that's one, as Git's is found.
+#[derive(Clone, Default, PartialEq)]
 pub struct Project {
     /// Holds a `Cargo.toml`.
-    pub cargo: bool,
+    pub cargo: Option<PathBuf>,
     /// Holds a `pyproject.toml`, `setup.py` or Django `manage.py`, or a venv.
-    pub python: bool,
+    pub python: Option<PathBuf>,
 }
 
 impl Project {
     pub fn detect(dir: &Path) -> Self {
-        let has = |name: &str| dir.join(name).is_file();
+        let root = |is_root: fn(&Path) -> bool| {
+            dir.ancestors().find(|d| is_root(d)).map(Path::to_path_buf)
+        };
+
         Self {
-            cargo: has("Cargo.toml"),
-            python: ["pyproject.toml", "setup.py", "manage.py"]
-                .into_iter()
-                .any(has)
-                || venv_python(dir).is_some(),
+            cargo: root(|d| d.join("Cargo.toml").is_file()),
+            python: root(|d| {
+                ["pyproject.toml", "setup.py", "manage.py"]
+                    .iter()
+                    .any(|m| d.join(m).is_file())
+                    || venv_python(d).is_some()
+            }),
         }
     }
 }
@@ -448,7 +454,7 @@ pub fn python_run(dir: &Path) -> Result<String, String> {
     match entry_point(dir) {
         Some(args) => Ok(format!("{python} {args}")),
         None => Err(format!(
-            "run: no manage.py, nor {} in this folder, `src`, or the project's package folder",
+            "run: no manage.py, nor {} in the project's root, `src`, or its package folder",
             ENTRY_POINTS.join(", ")
         )),
     }

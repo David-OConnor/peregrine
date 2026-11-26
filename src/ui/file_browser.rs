@@ -25,6 +25,7 @@ use crate::{
         file_icons, path_bar, search, terminal,
     },
     viewer,
+    wsl::{self, Here},
 };
 
 /// New folder, while the listing has the keyboard. Cmd+Option+N on Mac.
@@ -549,7 +550,8 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
     }
 
     if paste {
-        state.paste_files(ui.ctx());
+        let cwd = state.cwd().to_path_buf();
+        state.paste_files(cwd, ui.ctx());
     }
 
     // Deep search follows the Search box on its row while there's room for
@@ -649,12 +651,14 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
     // While a Deep search is set, its results stand in for the listing.
     if let Some(search) = &state.deep_search {
         let home = state.home.as_deref();
+        let tab_distro = state.here().map(|h| h.distro);
         let action = search::deep_search_results(
             search,
             &state.ui.files_search,
             &state.selection.paths,
             &state.dir_bookmarks,
             home,
+            tab_distro.as_deref(),
             ui,
         );
         apply_row_action(state, ui, action);
@@ -949,6 +953,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
 
     let selected = &state.selection.paths;
     let lead = state.selected_file.as_ref().map(|d| d.path.as_path());
+    let tab_distro = state.here().map(|h| h.distro);
     let dark = ui.visuals().dark_mode;
     let mut action: Option<RowAction> = None;
 
@@ -1063,7 +1068,12 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
                 }
 
                 let only_selected = is_selected && selected.len() == 1;
-                if let Some(a) = row_action(ui, &resp, &f.path, f.is_folder, only_selected) {
+                let row_file = RowFile {
+                    path: &f.path,
+                    is_folder: f.is_folder,
+                    tab_distro: tab_distro.as_deref(),
+                };
+                if let Some(a) = row_action(ui, &resp, row_file, only_selected) {
                     action = Some(a);
                 }
             };
@@ -1112,21 +1122,33 @@ pub(super) enum RowAction {
     Drop(FileDrop),
 }
 
-/// What `resp`, the Files row for `path`, was clicked, dragged or dropped
-/// on for. `only_selected` says it's the one row selected. A folder takes
-/// rows dropped on it (see [drop_target]).
+/// A Files row's file or folder.
+#[derive(Clone, Copy)]
+pub(super) struct RowFile<'a> {
+    pub path: &'a Path,
+    pub is_folder: bool,
+    /// The WSL distro the tab's in, if any.
+    pub tab_distro: Option<&'a str>,
+}
+
+/// What `resp`, the Files row for `row`, was clicked, dragged or dropped on
+/// for. `only_selected` says it's the one row selected. A folder takes rows
+/// dropped on it (see [drop_target]).
 pub(super) fn row_action(
     ui: &Ui,
     resp: &Response,
-    path: &Path,
-    is_folder: bool,
+    row: RowFile,
     only_selected: bool,
 ) -> Option<RowAction> {
+    let RowFile {
+        path, is_folder, ..
+    } = row;
+
     remember_drag_press(ui, resp, path);
     if is_folder && let Some(drop) = drop_target(ui, resp, path) {
         return Some(RowAction::Drop(drop));
     }
-    if let Some(item) = context_menu(ui, resp, Some((path, is_folder))) {
+    if let Some(item) = context_menu(ui, resp, Some(row)) {
         return Some(RowAction::Menu(item));
     }
     let path = path.to_path_buf();
@@ -1192,21 +1214,108 @@ pub(super) enum MenuItem {
     Edit(PathBuf),
     /// Open the file with the OS's default program.
     Open(PathBuf),
+    /// Run the Linux program in this WSL distro.
+    RunWsl(PathBuf, String),
     /// Extract the zip archive into a folder beside it.
     Extract(PathBuf),
     NewFolder,
     NewFile,
     /// Compress the selected rows into a zip archive.
     Compress,
+    /// Cut (`true`) or copy the selected rows.
+    CutCopy(bool),
+    /// Paste the clipboard's files into this folder, or with `None`, the
+    /// tab's cwd.
+    Paste(Option<PathBuf>),
 }
 
-/// The right-click menu of `resp`, a Files `row` (its path, and whether it's
-/// a folder) or the background under them. Returns what's picked from it.
-/// As in a file manager, only a row's menu acts on the selection, and the
-/// file items at its top, on that row.
-fn context_menu(ui: &Ui, resp: &Response, row: Option<(&Path, bool)>) -> Option<MenuItem> {
+/// How a file runs, for its right-click menu and a double-click.
+#[derive(Clone)]
+pub(super) enum Runs {
+    /// It doesn't, or only as its default program opens it.
+    Not,
+    /// A program the OS runs: an `.exe` on Windows, or +x elsewhere.
+    Native,
+    /// A Linux program in a WSL tab, or in a distro: run in that distro.
+    InWsl(String),
+    /// A Linux program on a Windows drive: run in any distro, the default
+    /// first.
+    WithWsl(Vec<String>),
+}
+
+impl Runs {
+    /// For the file at `path`, listed in a tab in `tab_distro`, if WSL. On
+    /// Windows, reads its first bytes when it has no extension.
+    pub(super) fn of(path: &Path, tab_distro: Option<&str>) -> Self {
+        if wsl::is_linux_program(path)
+            && let Some(dir) = path.parent()
+        {
+            if let Some(here) = Here::of(dir, tab_distro) {
+                return Self::InWsl(here.distro);
+            }
+
+            let distros: Vec<String> = wsl::distros().into_iter().map(|d| d.name).collect();
+            let reachable = distros
+                .first()
+                .is_some_and(|d| Here::of(dir, Some(d)).is_some());
+            if reachable {
+                return Self::WithWsl(distros);
+            }
+        }
+
+        if files::is_executable_path(path) {
+            Self::Native
+        } else {
+            Self::Not
+        }
+    }
+
+    /// The distro a double-click runs it in, if a Linux program.
+    pub(super) fn wsl_default(&self) -> Option<&str> {
+        match self {
+            Self::InWsl(d) => Some(d),
+            Self::WithWsl(ds) => ds.first().map(String::as_str),
+            _ => None,
+        }
+    }
+}
+
+/// Where the open right-click menu's file, and how it runs, are kept: worked
+/// out once as it opens, since that may read the file.
+fn menu_runs_id() -> Id {
+    Id::new("files_menu_runs")
+}
+
+/// Whether the clipboard held files as the open right-click menu opened.
+fn menu_can_paste_id() -> Id {
+    Id::new("files_menu_can_paste")
+}
+
+/// The right-click menu of `resp`, a Files `row` or the background under
+/// them. Returns what's picked from it. As in a file manager, only a row's
+/// menu acts on the selection, and the file items at its top, on that row.
+fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuItem> {
+    let keys = |key| {
+        ui.ctx()
+            .format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, key))
+    };
     let new_folder_keys = ui.ctx().format_shortcut(&NEW_FOLDER);
+    // Paste goes into a folder row, or from the background, the cwd. Not
+    // offered on a file.
+    let paste_dest = match row {
+        None => Some(None),
+        Some(r) if r.is_folder => Some(Some(r.path.to_path_buf())),
+        Some(_) => None,
+    };
     let mut picked = None;
+
+    if resp.secondary_clicked() {
+        ui.data_mut(|d| d.remove::<(PathBuf, Runs)>(menu_runs_id()));
+        if paste_dest.is_some() {
+            let can_paste = clipboard::get_files().is_ok_and(|f| f.is_some());
+            ui.data_mut(|d| d.insert_temp(menu_can_paste_id(), can_paste));
+        }
+    }
 
     resp.context_menu(|ui| {
         let mut item = |ui: &mut Ui, button: Button, item: MenuItem| {
@@ -1217,9 +1326,14 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<(&Path, bool)>) -> Option<
             resp
         };
 
-        if let Some((path, false)) = row {
+        if let Some(RowFile {
+            path,
+            is_folder: false,
+            tab_distro,
+        }) = row
+        {
             let file = || path.to_path_buf();
-            // Bold whichever of View and Open a double-click does.
+            // Bold whichever of View, Open and Run a double-click does.
             let label = |text: &str, default: bool| {
                 let text = RichText::new(text);
                 Button::new(if default {
@@ -1228,23 +1342,80 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<(&Path, bool)>) -> Option<
                     text
                 })
             };
+
+            let cached = ui
+                .data(|d| d.get_temp::<(PathBuf, Runs)>(menu_runs_id()))
+                .filter(|(p, _)| p == path);
+            let runs = match cached {
+                Some((_, runs)) => runs,
+                None => {
+                    let runs = Runs::of(path, tab_distro);
+                    ui.data_mut(|d| d.insert_temp(menu_runs_id(), (file(), runs.clone())));
+                    runs
+                }
+            };
+            let in_wsl = runs.wsl_default().is_some();
+
             let viewable = viewer::can_view(path);
             if viewable {
-                item(ui, label("View", true), MenuItem::View(file()));
+                item(ui, label("View", !in_wsl), MenuItem::View(file()));
                 if !viewer::is_image(path) {
                     item(ui, Button::new("Edit"), MenuItem::Edit(file()));
                 } else if cfg!(windows) {
                     item(ui, Button::new("Edit"), MenuItem::Edit(file())).on_hover_text("In Paint");
                 }
             }
-            item(ui, label("Open", !viewable), MenuItem::Open(file()))
-                .on_hover_text("With its default program");
+            match runs {
+                Runs::InWsl(distro) => {
+                    let hover = format!("In {distro}");
+                    item(ui, label("Run", true), MenuItem::RunWsl(file(), distro))
+                        .on_hover_text(hover);
+                }
+                Runs::WithWsl(distros) => {
+                    for distro in distros {
+                        let text = format!("Run with {distro}");
+                        item(ui, label(&text, true), MenuItem::RunWsl(file(), distro));
+                    }
+                }
+                Runs::Native if !viewable => {
+                    item(ui, label("Run", true), MenuItem::Open(file()));
+                }
+                Runs::Native | Runs::Not => {
+                    item(ui, label("Open", !viewable), MenuItem::Open(file()))
+                        .on_hover_text("With its default program");
+                }
+            }
             if files::is_zip(path) {
                 item(ui, Button::new("Extract"), MenuItem::Extract(file()))
                     .on_hover_text("Into a new folder beside it");
             }
             ui.separator();
         }
+
+        if row.is_some() {
+            item(
+                ui,
+                Button::new("✂ Cut").shortcut_text(keys(Key::X)),
+                MenuItem::CutCopy(true),
+            );
+            item(
+                ui,
+                Button::new("🗐 Copy").shortcut_text(keys(Key::C)),
+                MenuItem::CutCopy(false),
+            );
+        }
+        if let Some(dest) = paste_dest {
+            let can_paste = ui.data(|d| d.get_temp(menu_can_paste_id()).unwrap_or(false));
+            ui.add_enabled_ui(can_paste, |ui| {
+                item(
+                    ui,
+                    Button::new("📋 Paste").shortcut_text(keys(Key::V)),
+                    MenuItem::Paste(dest),
+                )
+                .on_disabled_hover_text("No files on the clipboard");
+            });
+        }
+        ui.separator();
 
         item(
             ui,
@@ -1327,6 +1498,12 @@ pub(super) fn apply_row_action(state: &mut State, ui: &Ui, action: Option<RowAct
                 MenuItem::NewFolder => state.start_create(true),
                 MenuItem::NewFile => state.start_create(false),
                 MenuItem::Compress => state.compress_selected(ui.ctx()),
+                MenuItem::CutCopy(cut) => state.copy_selected(cut),
+                MenuItem::Paste(dest) => {
+                    let dest = dest.unwrap_or_else(|| state.cwd().to_path_buf());
+                    state.paste_files(dest, ui.ctx());
+                }
+                MenuItem::RunWsl(p, distro) => state.run_linux_program(&p, &distro),
                 item => open_from_menu(state, item),
             }
             ui.ctx().request_repaint();

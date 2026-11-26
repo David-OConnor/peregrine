@@ -666,6 +666,11 @@ pub fn same_volume(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Whether the file at `path` is executable (see [is_executable]).
+pub fn is_executable_path(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|md| !md.is_dir() && is_executable(path, &md))
+}
+
 /// Same test `shell` uses for the listing's [BrowserFile::is_executable]:
 /// Unix +x, or on Windows an `.exe` or `.msi`.
 #[cfg(unix)]

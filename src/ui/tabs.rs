@@ -501,8 +501,8 @@ pub fn tabs_bar(state: &mut State, ui: &mut Ui) {
     }
 }
 
-/// Whether any WSL distro is installed, for [wsl_menu]. Read once.
-fn wsl_installed() -> bool {
+/// Whether any WSL distro is installed. Read once.
+pub(super) fn wsl_installed() -> bool {
     static INSTALLED: LazyLock<bool> = LazyLock::new(|| !wsl::distros().is_empty());
 
     cfg!(windows) && *INSTALLED

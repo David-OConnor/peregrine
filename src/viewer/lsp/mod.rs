@@ -8,7 +8,7 @@
 //! tab editing a file of it, and is stopped a while after the last such
 //! tab leaves edit mode, or at once when the viewer window closes. Each
 //! edit sends the whole text, after a pause in typing: the editor only
-//! takes files up to 1 MB.
+//! takes files up to 1 MB. On screen: `crate::ui::viewer::lsp`.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -28,18 +28,16 @@ use self::{
     protocol::{Encoding, Lines, Position},
     server::Server,
 };
+use crate::ui::viewer::lsp::{Completion, Hover};
 
-mod process;
-mod protocol;
-mod server;
-mod view;
-
-pub(super) use view::severity_color;
+pub(crate) mod process;
+pub(crate) mod protocol;
+pub(crate) mod server;
 
 /// A change the language server made to the editor's text before the box
 /// is drawn (a completion taken, the file formatted), or a place it sent
 /// the caret to.
-pub(super) struct Edit {
+pub(crate) struct Edit {
     /// Where the caret goes, in chars.
     pub caret: usize,
     /// How many chars after it to select, such as a snippet's placeholder.
@@ -218,7 +216,7 @@ impl LspSettings {
 }
 
 /// What starting a server runs.
-pub(super) struct Launch {
+pub(crate) struct Launch {
     /// The program's name, such as `rust-analyzer`.
     name: String,
     program: PathBuf,
@@ -227,7 +225,7 @@ pub(super) struct Launch {
 
 /// The servers running, for every tab of the viewer window.
 #[derive(Default)]
-pub(super) struct Servers {
+pub(crate) struct Servers {
     list: Vec<Arc<Mutex<Server>>>,
     settings: LspSettings,
     /// Bumped when servers are turned off or on: tabs drop theirs.
@@ -235,13 +233,13 @@ pub(super) struct Servers {
 }
 
 impl Servers {
-    pub(super) fn settings(&self) -> &LspSettings {
+    pub(crate) fn settings(&self) -> &LspSettings {
         &self.settings
     }
 
     /// Apply `settings`. Servers whose command changed are replaced, as
     /// tabs using them notice.
-    pub(super) fn set_settings(&mut self, settings: LspSettings) {
+    pub(crate) fn set_settings(&mut self, settings: LspSettings) {
         if settings == self.settings {
             return;
         }
@@ -263,7 +261,7 @@ impl Servers {
     /// server, starting one if need be. `None` if servers are off, or none
     /// serves the language. Call in the viewer window's pass: the server's
     /// replies repaint it.
-    pub(super) fn attach(
+    pub(crate) fn attach(
         &mut self,
         ctx: &Context,
         path: &Path,
@@ -304,7 +302,7 @@ impl Servers {
 
     /// Take in what the servers sent, and stop the ones no tab has used for
     /// a while, or that stopped by themselves.
-    pub(super) fn poll(&mut self) {
+    pub(crate) fn poll(&mut self) {
         let now = Instant::now();
         self.list.retain(|server| {
             let used = Arc::strong_count(server) > 1;
@@ -321,7 +319,7 @@ impl Servers {
         });
     }
 
-    pub(super) fn stop_all(&mut self) {
+    pub(crate) fn stop_all(&mut self) {
         self.list.clear();
     }
 }
@@ -450,7 +448,7 @@ fn project_root(path: &Path, config: &Config) -> PathBuf {
 }
 
 /// A problem in the text, placed.
-pub(super) struct Diag {
+pub(crate) struct Diag {
     /// Chars of the text.
     pub range: Range<usize>,
     /// 1 error, 2 warning, 3 information, 4 hint.
@@ -459,7 +457,7 @@ pub(super) struct Diag {
 }
 
 /// Where go to definition went, in another file.
-pub(super) struct Jump {
+pub(crate) struct Jump {
     pub path: PathBuf,
     at: Position,
     encoding: Encoding,
@@ -470,7 +468,7 @@ pub(super) struct Jump {
 
 impl Jump {
     /// Where it is in `text`, the file's.
-    pub(super) fn char_index(&self, text: &str) -> usize {
+    pub(crate) fn char_index(&self, text: &str) -> usize {
         Lines::new(text).char_index(text, self.at, self.encoding)
     }
 }
@@ -484,34 +482,34 @@ struct Requests {
 }
 
 /// One tab's file, open in a server. Dropping it closes it there.
-pub(super) struct DocLsp {
-    server: Arc<Mutex<Server>>,
+pub(crate) struct DocLsp {
+    pub(crate) server: Arc<Mutex<Server>>,
     generation: u64,
     key: String,
-    uri: String,
+    pub(crate) uri: String,
     version: i32,
     /// The texts sent lately, newest last, by version.
     sent: VecDeque<(i32, Arc<str>)>,
     /// The editor's text, as of its last change: what [Self::diagnostics]
     /// are placed in.
-    text: Arc<str>,
+    pub(crate) text: Arc<str>,
     lines: Option<Lines>,
     /// When `text` changed without being sent yet.
     changed_at: Option<Instant>,
     /// The publication `diagnostics` are from.
     published: u64,
-    diagnostics: Vec<Diag>,
+    pub(crate) diagnostics: Vec<Diag>,
     /// Each line's worst problem's severity, or 0; built when drawn.
     marks: Option<Vec<u8>>,
     requests: Requests,
-    hover: view::Hover,
-    completion: Option<view::Completion>,
+    pub(crate) hover: Hover,
+    pub(crate) completion: Option<Completion>,
     /// F8 or a click on the problem count: go to the next problem, or
     /// with `false`, the one before.
-    step: Option<bool>,
+    pub(crate) step: Option<bool>,
     jump: Option<Jump>,
     /// Shown in the toolbar, e.g. that there's no definition to go to.
-    notice: Option<String>,
+    pub(crate) notice: Option<String>,
 }
 
 impl DocLsp {
@@ -546,7 +544,7 @@ impl DocLsp {
             diagnostics: Vec::new(),
             marks: None,
             requests: Requests::default(),
-            hover: view::Hover::default(),
+            hover: Hover::default(),
             completion: None,
             step: None,
             jump: None,
@@ -556,17 +554,17 @@ impl DocLsp {
 
     /// Whether this should be dropped for a new one: servers were turned
     /// off or on, or its server's command changed, or it was restarted.
-    pub(super) fn stale(&self, servers: &Servers) -> bool {
+    pub(crate) fn stale(&self, servers: &Servers) -> bool {
         self.generation != servers.generation || lock(&self.server).retired
     }
 
     /// Replace the server, which the toolbar's Restart does.
-    pub(super) fn restart(&self) {
+    pub(crate) fn restart(&self) {
         lock(&self.server).retired = true;
     }
 
     /// The file was saved: servers like rust-analyzer check it then.
-    pub(super) fn saved(&mut self) {
+    pub(crate) fn saved(&mut self) {
         self.flush();
         lock(&self.server).notify(
             "textDocument/didSave",
@@ -575,11 +573,11 @@ impl DocLsp {
     }
 
     /// Where go to definition went, in another file, once.
-    pub(super) fn take_jump(&mut self) -> Option<Jump> {
+    pub(crate) fn take_jump(&mut self) -> Option<Jump> {
         self.jump.take()
     }
 
-    fn encoding(&self) -> Encoding {
+    pub(crate) fn encoding(&self) -> Encoding {
         lock(&self.server).caps().encoding
     }
 
@@ -589,7 +587,7 @@ impl DocLsp {
     }
 
     /// The position of char `at` of the text.
-    fn position(&mut self, at: usize) -> Position {
+    pub(crate) fn position(&mut self, at: usize) -> Position {
         let encoding = self.encoding();
         let text = Arc::clone(&self.text);
         self.lines().position(&text, at, encoding)
@@ -597,7 +595,7 @@ impl DocLsp {
 
     /// Follow the editor's text becoming `text`: problems after the change
     /// move with the text, and the change is sent after a pause.
-    fn track(&mut self, text: &Arc<str>) {
+    pub(crate) fn track(&mut self, text: &Arc<str>) {
         if Arc::ptr_eq(&self.text, text) {
             return;
         }
@@ -612,7 +610,7 @@ impl DocLsp {
     }
 
     /// Send the text if it changed since last sent.
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
         if self.changed_at.take().is_none() {
             return;
         }
@@ -631,7 +629,7 @@ impl DocLsp {
     }
 
     /// Send the text once typing pauses.
-    fn tick(&mut self, ctx: &Context) {
+    pub(crate) fn tick(&mut self, ctx: &Context) {
         if let Some(at) = self.changed_at {
             let wait = DEBOUNCE.saturating_sub(at.elapsed());
             if wait.is_zero() {
@@ -643,7 +641,7 @@ impl DocLsp {
     }
 
     /// Take the server's latest problems for this file, placed in the text.
-    fn refresh_diagnostics(&mut self) {
+    pub(crate) fn refresh_diagnostics(&mut self) {
         let server = Arc::clone(&self.server);
         let server = lock(&server);
         let Some(published) = server.diagnostics(&self.key) else {
@@ -685,7 +683,7 @@ impl DocLsp {
     }
 
     /// Each line's worst problem's severity, or 0.
-    fn marks(&mut self) -> &[u8] {
+    pub(crate) fn marks(&mut self) -> &[u8] {
         if self.marks.is_none() {
             let mut marks = vec![0; self.lines().count()];
             let lines = self.lines.as_ref().expect("built above");
@@ -702,7 +700,7 @@ impl DocLsp {
 
     /// The text up to date in the server, then `request` with the text
     /// document and `at`'s position. `None` if it isn't ready.
-    fn request_at(&mut self, method: &str, at: usize, kind: Kind) -> Option<i64> {
+    pub(crate) fn request_at(&mut self, method: &str, at: usize, kind: Kind) -> Option<i64> {
         self.flush();
         let position = self.position(at);
         lock(&self.server).request(
@@ -712,7 +710,7 @@ impl DocLsp {
         )
     }
 
-    fn request_definition(&mut self, at: usize) {
+    pub(crate) fn request_definition(&mut self, at: usize) {
         if !lock(&self.server).caps().definition {
             return;
         }
@@ -723,7 +721,7 @@ impl DocLsp {
     }
 
     /// Format the file with indents of `tab` (tabs if `None`).
-    fn request_format(&mut self, spaces: Option<usize>) {
+    pub(crate) fn request_format(&mut self, spaces: Option<usize>) {
         self.flush();
         let mut server = lock(&self.server);
         if !server.caps().formatting {
@@ -745,7 +743,7 @@ impl DocLsp {
     /// Take the replies to go to definition and format, if they're in.
     /// Returns an edit made to `text`, the editor's, with its caret at
     /// `caret`.
-    fn take_replies(&mut self, text: &mut String, caret: usize) -> Option<Edit> {
+    pub(crate) fn take_replies(&mut self, text: &mut String, caret: usize) -> Option<Edit> {
         let mut edit = None;
         // Each reply taken in a statement of its own: the lock mustn't be
         // held while handling it, which locks again.
@@ -894,7 +892,7 @@ fn shift(diagnostics: &mut [Diag], old: &str, new: &str) {
 /// Replace each of `edits`' char ranges of `text` with its text. Ranges
 /// mustn't overlap; one that does is skipped. Insertions at the same place
 /// go in in the order given, as LSP says.
-fn apply(text: &mut String, edits: Vec<(Range<usize>, String)>) {
+pub(crate) fn apply(text: &mut String, edits: Vec<(Range<usize>, String)>) {
     let mut edits: Vec<(usize, (Range<usize>, String))> = edits.into_iter().enumerate().collect();
     // Last first, so the earlier ranges stay put.
     edits.sort_by_key(|(i, (range, _))| std::cmp::Reverse((range.start, range.end, *i)));

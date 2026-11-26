@@ -12,7 +12,7 @@ const BOX_WIDTH: f32 = 200.;
 
 /// One viewer tab's go-to-line box.
 #[derive(Default)]
-pub(super) struct GoTo {
+pub(crate) struct GoTo {
     open: bool,
     input: String,
     /// Focus the box: it just opened.

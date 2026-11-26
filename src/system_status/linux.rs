@@ -95,6 +95,7 @@ impl ProcessReader {
             readings.push(Reading {
                 pid,
                 started: stat.started,
+                parent: stat.parent,
                 name,
                 cpu_ns,
                 memory,
@@ -118,6 +119,7 @@ fn read_small<'a>(path: &str, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
 struct Stat<'a> {
     name: &'a str,
     defunct: bool,
+    parent: u32,
     flags: u64,
     cpu_ticks: u64,
     started: u64,
@@ -131,7 +133,8 @@ fn parse_stat(text: &str) -> Option<Stat<'_>> {
     let name = text.get(open + 1..close)?;
     let mut fields = text.get(close + 1..)?.split_ascii_whitespace();
     let state = fields.next()?;
-    let flags = fields.nth(5)?.parse().ok()?;
+    let parent = fields.next()?.parse().ok()?;
+    let flags = fields.nth(4)?.parse().ok()?;
     let user: u64 = fields.nth(4)?.parse().ok()?;
     let system: u64 = fields.next()?.parse().ok()?;
     let started = fields.nth(6)?.parse().ok()?;
@@ -139,6 +142,7 @@ fn parse_stat(text: &str) -> Option<Stat<'_>> {
     Some(Stat {
         name,
         defunct: matches!(state, "Z" | "X"),
+        parent,
         flags,
         cpu_ticks: user.saturating_add(system),
         started,

@@ -34,6 +34,7 @@ mod system_status;
 pub mod tab_keys;
 mod tabs;
 pub mod terminal;
+pub mod viewer;
 pub mod zoom;
 
 use crate::{
@@ -43,7 +44,8 @@ use crate::{
     path_color::{self},
     render_with_tilde, run_command,
     state::State,
-    submit_command, viewer,
+    submit_command,
+    viewer::{ImagePreview, can_view},
 };
 
 pub const WINDOW_WIDTH: f32 = 1400.;
@@ -445,12 +447,20 @@ fn apply_action(state: &mut State, action: Option<ListAction>) {
             let msg = state.toggle_bookmark(p);
             state.push_out(msg, OutType::StdOut);
         }
-        // Either way, the file's dir moves to the top of Recent dirs.
+        // Any way, the file's dir moves to the top of Recent dirs. A Linux
+        // program runs, in WSL.
         Some(ListAction::OpenFile(p)) => {
+            let tab_distro = state.here().map(|h| h.distro);
+            let runs = file_browser::Runs::of(&p, tab_distro.as_deref());
+            if let Some(distro) = runs.wsl_default() {
+                state.run_linux_program(&p, distro);
+                return;
+            }
+
             if let Some(dir) = p.parent() {
                 state.touch_recent_dir(dir);
             }
-            if viewer::can_view(&p) {
+            if can_view(&p) {
                 state.file_viewers.open(p);
             } else if let Err(e) = open_with_default_app(&p) {
                 state.push_out(
@@ -544,7 +554,7 @@ fn file_details(
     folder_size: Option<&FolderSize>,
     summary: Option<&SelectionSummary>,
     home: Option<&Path>,
-    preview: &viewer::ImagePreview,
+    preview: &ImagePreview,
     ui: &mut Ui,
 ) -> bool {
     if let Some(s) = summary {

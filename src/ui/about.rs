@@ -317,7 +317,12 @@ fn shortcut_groups(mac: bool) -> Vec<(&'static str, Shortcuts)> {
             },
         ),
         (
-            if mac { "Cmd + Option + N" } else { "Ctrl + Alt + N" }.into(),
+            if mac {
+                "Cmd + Option + N"
+            } else {
+                "Ctrl + Alt + N"
+            }
+            .into(),
             "New folder",
         ),
         (

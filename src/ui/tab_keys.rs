@@ -2,7 +2,7 @@
 //! previous, and jump to a tab by number. They're taken out of the frame's
 //! input before any widget runs, so the CLI input box doesn't also act on
 //! them (egui's text edit deletes a word on Ctrl+W, for one). The file
-//! viewer window takes them too, for its own tabs (see `crate::viewer`).
+//! viewer window takes them too, for its own tabs (see `crate::ui::viewer`).
 //!
 //! `Modifiers::COMMAND` is Ctrl on Windows and Linux, and Cmd on Mac.
 

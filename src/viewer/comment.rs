@@ -8,7 +8,7 @@ use egui::text::{CCursor, CCursorRange};
 
 /// How a language comments out a line.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Comment {
+pub(crate) enum Comment {
     /// A marker before the line, such as `// `.
     Line(&'static str),
     /// Markers around the line, such as `<!-- ` and ` -->`, for languages
@@ -26,7 +26,7 @@ pub(super) type Edit = (usize, usize, &'static str);
 /// there are only blank lines. Markers go at the lines' least indentation, so
 /// they line up. Returns the selection over the same text as before, taking
 /// in the markers at its ends.
-pub(super) fn toggle(text: &mut String, range: CCursorRange, comment: Comment) -> CCursorRange {
+pub(crate) fn toggle(text: &mut String, range: CCursorRange, comment: Comment) -> CCursorRange {
     let lines = lines(text, range);
     let mut targets: Vec<_> = lines
         .iter()

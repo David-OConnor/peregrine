@@ -25,6 +25,7 @@ pub mod space;
 
 /// What a process's memory figure means here.
 pub use platform::PROCESS_MEMORY;
+pub(crate) use platform::ProcessReader;
 use processes::{HALF_HOUR, MINUTE, Recent, Usage};
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -377,7 +378,7 @@ impl Sampler {
 
 /// Seconds from `last` to `now`, or None after a gap too long to have been
 /// recording through, as when the pane was closed.
-fn recording_seconds(last: Instant, now: Instant) -> Option<f64> {
+pub(crate) fn recording_seconds(last: Instant, now: Instant) -> Option<f64> {
     let elapsed = now.saturating_duration_since(last);
 
     (!elapsed.is_zero() && elapsed <= SAMPLE_INTERVAL * 3).then_some(elapsed.as_secs_f64())
