@@ -284,6 +284,31 @@ pub(crate) fn indent(text: &mut String, range: CCursorRange, unit: &'static str)
     comment::apply(text, range, &edits)
 }
 
+/// Shift+Tab, as in JetBrains IDEs: take one level, `width` columns, of
+/// indentation off each line `range` touches, or all of it if it's less. A
+/// tab reaches the next multiple of `width`, so mixed tabs and spaces come
+/// off by what they look like. Returns the selection over the same text; an
+/// end in the indentation taken off goes to its line's start.
+pub(crate) fn unindent(text: &mut String, range: CCursorRange, width: usize) -> CCursorRange {
+    let edits: Vec<comment::Edit> = comment::lines(text, range)
+        .into_iter()
+        .filter_map(|(at, line)| {
+            let mut column = 0;
+            let len = line
+                .bytes()
+                .take_while(|&b| {
+                    let take = column < width && matches!(b, b' ' | b'\t');
+                    column = if b == b'\t' { width } else { column + 1 };
+                    take
+                })
+                .count();
+            (len > 0).then_some((at, len, ""))
+        })
+        .collect();
+
+    comment::apply(text, range, &edits)
+}
+
 fn read_complete(path: &Path) -> Result<Vec<u8>, String> {
     let bytes = read_bytes(path, MAX_BYTES + 1)?;
     if bytes.len() as u64 > MAX_BYTES {
@@ -302,4 +327,53 @@ fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
         Ok(bytes)
     };
     read().map_err(|e| format!("Couldn't read {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::text::CCursor;
+
+    /// `unindent` over chars `from..to` of `text`: the text, and the
+    /// selection after, as chars.
+    fn unindent_at(text: &str, from: usize, to: usize) -> (String, (usize, usize)) {
+        let mut text = text.to_owned();
+        let range = CCursorRange::two(CCursor::new(from), CCursor::new(to));
+        let range = unindent(&mut text, range, 4);
+        (text, (range.secondary.index.0, range.primary.index.0))
+    }
+
+    #[test]
+    fn unindent_caret_line() {
+        // One level, keeping the caret on the same text.
+        assert_eq!(
+            unindent_at("a\n        b", 11, 11),
+            ("a\n    b".into(), (7, 7))
+        );
+        assert_eq!(unindent_at("\t\tb", 3, 3), ("\tb".into(), (2, 2)));
+        // Less than a level: all of it.
+        assert_eq!(unindent_at("  b", 3, 3), ("b".into(), (1, 1)));
+        // Mixed, by its width: 2 spaces and a tab are a level.
+        assert_eq!(unindent_at("  \t\tb", 5, 5), ("\tb".into(), (2, 2)));
+        // A caret in the indentation taken off goes to the line's start.
+        assert_eq!(unindent_at("x\n      b", 4, 4), ("x\n  b".into(), (2, 2)));
+        // Nothing to take off.
+        assert_eq!(unindent_at("b", 1, 1), ("b".into(), (1, 1)));
+    }
+
+    #[test]
+    fn unindent_selection() {
+        let text = "    a\n  b\nc\n\t\td\ne";
+        // From after `a` to the start of `e`, which stays as it is.
+        let end = text.find('e').unwrap();
+        assert_eq!(
+            unindent_at(text, 5, end),
+            ("a\nb\nc\n\td\ne".into(), (1, 9))
+        );
+        // A selection from a line's start keeps its start there.
+        assert_eq!(
+            unindent_at(text, 0, 9),
+            ("a\nb\nc\n\t\td\ne".into(), (0, 3))
+        );
+    }
 }
