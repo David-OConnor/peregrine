@@ -2837,35 +2837,43 @@ impl State {
             return;
         };
         let (host, port, user) = (rt.host.clone(), rt.port, rt.username.clone());
-        self.connect_with(host, port, user);
+        self.connect_with(host, port, user, None);
     }
 
-    /// `ssh <index>` (a saved remote) or `ssh [user@]host[:port] [port]` (a
-    /// freeform target). Mirrors the CLI's `ssh` built-in so the typed command
-    /// behaves the same in both frontends.
+    /// `ssh <index>` (a saved remote) or `ssh [-i key] [user@]host[:port]
+    /// [port]` (a freeform target). Mirrors the CLI's `ssh` built-in so the
+    /// typed command behaves the same in both frontends.
     pub fn cmd_ssh(&mut self, args: &str) {
         let args = args.trim();
         if args.is_empty() {
-            self.push_out(
-                "ssh: usage: ssh [user@]host [port]  |  ssh <saved-index>",
-                OutType::StdErr,
-            );
+            self.push_out(format!("ssh: {}", ssh::SSH_USAGE), OutType::StdErr);
             return;
         }
+
         // A bare number selects a saved remote by its index.
         if let Ok(idx) = args.parse::<usize>() {
             self.connect_remote(idx);
             return;
         }
-        let (host, port, user) = parse_remote_spec(args);
-        self.connect_with(host, port, user);
+
+        match ssh::parse_ssh_args(args, self.home.as_deref(), self.cwd()) {
+            Ok(t) => self.connect_with(t.host, t.port, t.user, t.identity),
+            Err(e) => self.push_out(format!("ssh: {e}"), OutType::StdErr),
+        }
     }
 
     /// Start connecting the active tab, in the background: the window stays
     /// live, and [Self::pump_remotes] takes over once the connection is up
-    /// (or has failed). SSH keys are tried, and the keyring's saved password
-    /// when there is one. Replaces any connection the tab already has.
-    pub fn connect_with(&mut self, host: String, port: u16, user: String) {
+    /// (or has failed). The `identity` key file and SSH keys are tried, and
+    /// the keyring's saved password when there is one. Replaces any
+    /// connection the tab already has.
+    pub fn connect_with(
+        &mut self,
+        host: String,
+        port: u16,
+        user: String,
+        identity: Option<PathBuf>,
+    ) {
         let i = self.ui.active_tab;
         if self.running[i].is_some() {
             self.push_out(
@@ -2892,6 +2900,7 @@ impl State {
                 port,
                 user,
                 password,
+                identity,
                 cols,
                 rows,
             },

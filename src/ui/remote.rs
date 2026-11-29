@@ -157,7 +157,7 @@ fn remote_form(state: &mut State, ui: &mut Ui) {
             .clicked()
         {
             match state.save_remote_from_form() {
-                Ok((host, port, user)) => state.connect_with(host, port, user),
+                Ok((host, port, user)) => state.connect_with(host, port, user, None),
                 Err(e) => state.push_out(format!("remote: {e}"), OutType::StdErr),
             }
         }
