@@ -147,6 +147,69 @@ pub fn is_zip(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
 }
 
+/// A script the Files menu's Run runs.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Script {
+    /// Natively, or in WSL on Windows.
+    Sh,
+    /// `.bat` or `.ps1`, in PowerShell. Windows only.
+    PowerShell,
+}
+
+/// `path`'s [Script] kind, by extension.
+pub fn script(path: &Path) -> Option<Script> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+
+    match ext.as_str() {
+        "sh" => Some(Script::Sh),
+        "bat" | "ps1" if cfg!(windows) => Some(Script::PowerShell),
+        _ => None,
+    }
+}
+
+/// The line that runs the script at `path` from its own dir: `.\x.bat` in
+/// PowerShell, or for `.sh`, its `#!` interpreter (else `sh`) on `./x.sh`,
+/// so it needn't be executable.
+pub fn script_line(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+
+    if script(path)? == Script::PowerShell {
+        let plain = name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        return Some(if plain {
+            format!(r".\{name}")
+        } else {
+            format!(r"& '.\{}'", name.replace('\'', "''"))
+        });
+    }
+
+    // As the kernel reads it: the interpreter, then one optional argument.
+    let mut head = Vec::new();
+    if let Ok(f) = fs::File::open(crate::wsl::fs_path(path)) {
+        use std::io::Read;
+        let _ = f.take(256).read_to_end(&mut head);
+    }
+    let first = head.split(|&b| b == b'\n').next().unwrap_or_default();
+    let shebang = first
+        .strip_prefix(b"#!")
+        .map(|l| String::from_utf8_lossy(l).trim().to_owned())
+        .filter(|l| !l.is_empty());
+
+    let mut words: Vec<String> = match &shebang {
+        Some(l) => match l.split_once([' ', '\t']) {
+            Some((prog, arg)) => vec![prog.to_owned(), arg.trim().to_owned()],
+            None => vec![l.clone()],
+        },
+        None => vec!["sh".to_owned()],
+    };
+    words.push(format!("./{name}"));
+
+    let quoted: Vec<String> = words.iter().map(|w| crate::wsl::sh_quote(w)).collect();
+
+    Some(quoted.join(" "))
+}
+
 /// Extract `archive` as [ZipJob::extract] says, returning the folder made.
 fn extract_zip(archive: &Path) -> Result<PathBuf, String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", archive.display());

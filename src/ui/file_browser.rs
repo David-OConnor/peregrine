@@ -1216,6 +1216,8 @@ pub(super) enum MenuItem {
     Open(PathBuf),
     /// Run the Linux program in this WSL distro.
     RunWsl(PathBuf, String),
+    /// Run the script, in this WSL distro or the system shell.
+    RunScript(PathBuf, Option<String>),
     /// Extract the zip archive into a folder beside it.
     Extract(PathBuf),
     NewFolder,
@@ -1270,6 +1272,36 @@ impl Runs {
         }
     }
 
+    /// How the script at `path` runs from its menu's Run (see
+    /// [files::script]): [Self::Native] in the system shell, or a `.sh` on
+    /// Windows in the distro it's in, or any.
+    fn of_script(path: &Path) -> Self {
+        let Some(script) = files::script(path) else {
+            return Self::Not;
+        };
+        if !cfg!(windows) || script != files::Script::Sh {
+            return Self::Native;
+        }
+        let Some(dir) = path.parent() else {
+            return Self::Not;
+        };
+
+        if let Some(here) = Here::of(dir, None) {
+            return Self::InWsl(here.distro);
+        }
+
+        let distros: Vec<String> = wsl::distros().into_iter().map(|d| d.name).collect();
+        let reachable = distros
+            .first()
+            .is_some_and(|d| Here::of(dir, Some(d)).is_some());
+
+        if reachable {
+            Self::WithWsl(distros)
+        } else {
+            Self::Not
+        }
+    }
+
     /// The distro a double-click runs it in, if a Linux program.
     pub(super) fn wsl_default(&self) -> Option<&str> {
         match self {
@@ -1310,7 +1342,7 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
     let mut picked = None;
 
     if resp.secondary_clicked() {
-        ui.data_mut(|d| d.remove::<(PathBuf, Runs)>(menu_runs_id()));
+        ui.data_mut(|d| d.remove::<(PathBuf, Runs, Runs)>(menu_runs_id()));
         if paste_dest.is_some() {
             let can_paste = clipboard::get_files().is_ok_and(|f| f.is_some());
             ui.data_mut(|d| d.insert_temp(menu_can_paste_id(), can_paste));
@@ -1343,15 +1375,18 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
                 })
             };
 
+            // The second is how it runs as a script (see [Runs::of_script]).
             let cached = ui
-                .data(|d| d.get_temp::<(PathBuf, Runs)>(menu_runs_id()))
-                .filter(|(p, _)| p == path);
-            let runs = match cached {
-                Some((_, runs)) => runs,
+                .data(|d| d.get_temp::<(PathBuf, Runs, Runs)>(menu_runs_id()))
+                .filter(|(p, ..)| p == path);
+            let (runs, script) = match cached {
+                Some((_, runs, script)) => (runs, script),
                 None => {
                     let runs = Runs::of(path, tab_distro);
-                    ui.data_mut(|d| d.insert_temp(menu_runs_id(), (file(), runs.clone())));
-                    runs
+                    let script = Runs::of_script(path);
+                    let entry = (file(), runs.clone(), script.clone());
+                    ui.data_mut(|d| d.insert_temp(menu_runs_id(), entry));
+                    (runs, script)
                 }
             };
             let in_wsl = runs.wsl_default().is_some();
@@ -1359,6 +1394,39 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
             let viewable = viewer::can_view(path);
             if viewable {
                 item(ui, label("View", !in_wsl), MenuItem::View(file()));
+            }
+
+            // Second from the top, after View.
+            match script {
+                Runs::Native => {
+                    let resp = item(ui, Button::new("Run"), MenuItem::RunScript(file(), None));
+                    if cfg!(windows) {
+                        resp.on_hover_text("In PowerShell");
+                    }
+                }
+                Runs::InWsl(distro) => {
+                    let hover = format!("In {distro}");
+                    item(
+                        ui,
+                        Button::new("Run"),
+                        MenuItem::RunScript(file(), Some(distro)),
+                    )
+                    .on_hover_text(hover);
+                }
+                Runs::WithWsl(distros) => {
+                    for distro in distros {
+                        let text = format!("Run with {distro}");
+                        item(
+                            ui,
+                            Button::new(text),
+                            MenuItem::RunScript(file(), Some(distro)),
+                        );
+                    }
+                }
+                Runs::Not => {}
+            }
+
+            if viewable {
                 if !viewer::is_image(path) {
                     item(ui, Button::new("Edit"), MenuItem::Edit(file()));
                 } else if cfg!(windows) {
@@ -1504,6 +1572,7 @@ pub(super) fn apply_row_action(state: &mut State, ui: &Ui, action: Option<RowAct
                     state.paste_files(dest, ui.ctx());
                 }
                 MenuItem::RunWsl(p, distro) => state.run_linux_program(&p, &distro),
+                MenuItem::RunScript(p, distro) => state.run_script(&p, distro.as_deref()),
                 item => open_from_menu(state, item),
             }
             ui.ctx().request_repaint();

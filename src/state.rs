@@ -29,7 +29,8 @@ use crate::{
     dir_watch::DirWatch,
     drag_out,
     files::{
-        Delete, FileDetails, FileSort, FolderSize, SelectionSummary, ZipJob, sort_browser_files,
+        self, Delete, FileDetails, FileSort, FolderSize, SelectionSummary, ZipJob,
+        sort_browser_files,
     },
     path_color, prefs,
     project::{Branches, Project},
@@ -2586,6 +2587,19 @@ impl State {
         clone_root: Option<String>,
         ctx: &egui::Context,
     ) {
+        let here = Here::of(dir, self.wsl[self.ui.active_tab].as_deref());
+        self.start_running_in(line, dir, here, clone_root, ctx);
+    }
+
+    /// [Self::start_running], in `here` if given, else the system shell.
+    fn start_running_in(
+        &mut self,
+        line: &str,
+        dir: &Path,
+        here: Option<Here>,
+        clone_root: Option<String>,
+        ctx: &egui::Context,
+    ) {
         let i = self.ui.active_tab;
         if self.running[i].is_some() {
             self.push_out(
@@ -2594,7 +2608,7 @@ impl State {
             );
             return;
         }
-        let here = Here::of(dir, self.wsl[i].as_deref());
+
         match RunningCmd::start(
             line,
             dir,
@@ -2687,6 +2701,40 @@ impl State {
             None => {
                 let msg = format!("run: {distro} can't reach {}", path.display());
                 self.push_out(msg, OutType::StdErr);
+            }
+        }
+    }
+
+    /// Run the script at `path` from its own dir (see [files::script_line]),
+    /// in the active tab: in `distro` if given, else the system shell, even
+    /// in a WSL tab. Its dir moves to the top of Recent dirs.
+    pub fn run_script(&mut self, path: &Path, distro: Option<&str>) {
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        self.touch_recent_dir(dir);
+
+        let Some(line) = files::script_line(path) else {
+            let msg = format!("run: can't run {}", path.display());
+            self.push_out(msg, OutType::StdErr);
+            return;
+        };
+
+        match distro {
+            Some(distro) => match Here::of(dir, Some(distro)) {
+                Some(here) => self.run_in_wsl(here, &line),
+                None => {
+                    let msg = format!("run: {distro} can't reach {}", path.display());
+                    self.push_out(msg, OutType::StdErr);
+                }
+            },
+            None => {
+                let Some(ctx) = self.egui_ctx.clone() else {
+                    return;
+                };
+                let shown = crate::render_with_tilde(dir, self.home.as_deref());
+                self.push_out(format!("{shown}> {line}"), OutType::Prompt);
+                self.start_running_in(&line, dir, None, None, &ctx);
             }
         }
     }
