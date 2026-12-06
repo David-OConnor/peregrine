@@ -58,7 +58,9 @@ pub(crate) struct Open {
 
 /// Extensions (lowercase) of plain-text files. A `.lock` file that `syntax`
 /// recognizes by name is highlighted instead.
-const TEXT_EXTENSIONS: [&str; 7] = ["txt", "log", "dat", "lock", "inp", "out", "xyz"];
+const TEXT_EXTENSIONS: [&str; 9] = [
+    "txt", "log", "dat", "lock", "inp", "out", "xyz", "mol2", "sdf",
+];
 /// Names (lowercase) of plain-text files that have no extension, or none as
 /// far as `Path::extension` is concerned: a leading dot starts the name.
 const TEXT_FILE_NAMES: [&str; 3] = [".gitignore", ".gitattributes", "license"];
