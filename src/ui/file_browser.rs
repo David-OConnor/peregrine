@@ -5,11 +5,13 @@ use std::{
 
 use eframe::epaint::text::cursor::CCursor;
 use egui::{
-    Align, Area, Atom, AtomExt, Button, Color32, DragAndDrop, Event, Frame, Id, Key,
+    Align, Area, Atom, AtomExt, Button, Color32, DragAndDrop, Event, FontId, Frame, Id, Key,
     KeyboardShortcut, Layout, Modal, Modifiers, Panel, PointerButton, Popup, PopupKind, Pos2, Rect,
-    Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui,
-    text::CCursorRange,
+    Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextFormat, TextStyle, Ui,
+    Vec2,
+    text::{CCursorRange, LayoutJob, TextWrapping},
 };
+use shell::BrowserFile;
 
 use crate::{
     OutType,
@@ -481,7 +483,11 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
         }
     });
 
-    sort_buttons(&mut new_sort, state.ui.files_sort, ui);
+    ui.horizontal_wrapped(|ui| {
+        view_toggle(ui, &mut state.ui.files_icons);
+        ui.add_space(8.);
+        sort_buttons(&mut new_sort, state.ui.files_sort, ui);
+    });
 
     if filters_changed {
         state.refresh_browser_files();
@@ -879,7 +885,12 @@ fn move_selection(state: &mut State, arrows: &[(Key, bool)]) -> bool {
             .as_ref()
             .and_then(|d| (0..rows.len()).find(|&k| *path_at(k) == d.path));
 
-        let to = arrow_target(key, from, rows.len(), state.ui.files_columns);
+        let columns = state.ui.files_columns;
+        let to = if state.ui.files_icons {
+            grid_arrow_target(key, from, rows.len(), columns)
+        } else {
+            arrow_target(key, from, rows.len(), columns)
+        };
         let Some(to) = to.filter(|&to| Some(to) != from) else {
             continue;
         };
@@ -923,9 +934,30 @@ fn arrow_target(key: Key, from: Option<usize>, len: usize, columns: usize) -> Op
     }
 }
 
+/// As [arrow_target], for the icon grid, filled across rows of `columns`
+/// as Explorer's is. Left and Right step through it; Up and Down move to
+/// the row beside, or Down to the last item when that row is shorter.
+fn grid_arrow_target(key: Key, from: Option<usize>, len: usize, columns: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let Some(i) = from else {
+        return Some(if key == Key::ArrowUp { len - 1 } else { 0 });
+    };
+
+    let columns = columns.max(1);
+    match key {
+        Key::ArrowLeft => i.checked_sub(1),
+        Key::ArrowRight => (i + 1 < len).then_some(i + 1),
+        Key::ArrowUp => i.checked_sub(columns),
+        Key::ArrowDown => ((i / columns + 1) * columns < len).then(|| (i + columns).min(len - 1)),
+        _ => None,
+    }
+}
+
 /// The Files panel's listing of its dir: one row per entry, in columns when
-/// they fit (see [draw]). `search_changed` and `arrow_moved` say
-/// the selection just moved, to be scrolled into view.
+/// they fit, or a grid of icons (see [draw]). `search_changed` and
+/// `arrow_moved` say the selection just moved, to be scrolled into view.
 fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: bool) {
     let home = state.home.clone();
 
@@ -956,8 +988,65 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
     let tab_distro = state.here().map(|h| h.distro);
     let dark = ui.visuals().dark_mode;
     let mut action: Option<RowAction> = None;
+    let mut background: Option<RowAction> = None;
 
     let mut rename_done: Option<bool> = None;
+
+    let look = |f: &BrowserFile| {
+        let is_selected = selected.contains(&f.path);
+        // A bookmarked folder is drawn on the same green as in Recent dirs,
+        // unless it's selected so the selection shows.
+        let bookmarked = f.is_folder && !is_selected && state.dir_bookmarks.contains(&f.path);
+        let file_type = if f.is_folder {
+            None
+        } else {
+            file_icons::file_type(&f.path)
+        };
+
+        let mut color = None;
+        if f.is_folder {
+            if bookmarked && !dark {
+                color = Some(BOOKMARKED_TEXT);
+            }
+            // Same color this folder has in any path shown elsewhere.
+            let path = render_with_tilde(&f.path, home.as_deref());
+            if let Some(c) = path_color::last_color(&path, Some("~"), dark) {
+                color = Some(c);
+            }
+        } else if f.is_executable {
+            color = Some(COLOR_EXECUTABLE);
+        } else if let Some(t) = file_type {
+            color = Some(t.name_color(dark));
+        }
+
+        EntryLook {
+            is_selected,
+            bookmarked,
+            file_type,
+            color,
+        }
+    };
+
+    // Scrolls the lead into view when the selection just moved, and takes
+    // what an entry's `resp` was clicked, dragged or dropped on for.
+    let mut respond = |ui: &Ui, resp: &Response, f: &BrowserFile, is_selected: bool| {
+        let is_lead = lead == Some(f.path.as_path());
+        if is_lead && search_changed {
+            resp.scroll_to_me(Some(Align::TOP));
+        } else if is_lead && arrow_moved {
+            resp.scroll_to_me(None);
+        }
+
+        let only_selected = is_selected && selected.len() == 1;
+        let row_file = RowFile {
+            path: &f.path,
+            is_folder: f.is_folder,
+            tab_distro: tab_distro.as_deref(),
+        };
+        if let Some(a) = row_action(ui, resp, row_file, only_selected) {
+            action = Some(a);
+        }
+    };
 
     let icon_slot = file_icons::slot_size(ui);
     let file_icon_id = Id::new("file_icon");
@@ -973,17 +1062,63 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // Under the rows, so it only gets clicks between and below them.
-            if let Some(a) = background_action(ui) {
-                action = Some(a);
-            }
+            background = background_action(ui);
             drag_autoscroll(ui);
-
-            // Rows butt up against each other, like a file manager's list.
-            ui.spacing_mut().item_spacing.y = 0.0;
 
             if state.ui.browser_files_filter.is_empty() && !state.ui.files_search.is_empty() {
                 ui.label(RichText::new("No matches.").italics().weak());
             }
+
+            let items = &state.ui.browser_files_filter;
+            if state.ui.files_icons {
+                let grid = IconGrid::new(ui);
+                let tile = |ui: &mut Ui, i: usize| {
+                    let Some(f) = state.browser_files.get(i) else {
+                        return;
+                    };
+
+                    let entry = look(f);
+                    let rename = state.ui.rename.as_mut().filter(|r| r.path == f.path);
+                    let sense = if rename.is_some() {
+                        Sense::hover()
+                    } else {
+                        Sense::click_and_drag()
+                    };
+                    let (rect, resp) = ui.allocate_exact_size(grid.tile, sense);
+                    let (name_rect, elided) =
+                        grid.paint_tile(ui, rect, &resp, f, &entry, rename.is_none());
+
+                    if let Some(r) = rename {
+                        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(name_rect));
+                        if let Some(apply) = tile_rename_box(&mut ui, r, f.is_folder) {
+                            rename_done = Some(apply);
+                        }
+                        return;
+                    }
+
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::Button,
+                            true,
+                            entry.is_selected,
+                            &f.disp_name,
+                        )
+                    });
+                    // The full name, when it's cut short.
+                    let resp = if elided {
+                        resp.on_hover_text(&f.disp_name)
+                    } else {
+                        resp
+                    };
+                    respond(ui, &resp, f, entry.is_selected);
+                };
+
+                return grid.show(ui, items, tile);
+            }
+
+            // Rows butt up against each other, like a file manager's list.
+            ui.spacing_mut().item_spacing.y = 0.0;
+
             let row = |ui: &mut Ui, i: usize| {
                 let Some(f) = state.browser_files.get(i) else {
                     return;
@@ -996,32 +1131,12 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
                     return;
                 }
 
-                let is_selected = selected.contains(&f.path);
-                // A bookmarked folder is drawn on the same green as in
-                // Recent dirs, unless it's selected so the selection shows.
-                let bookmarked =
-                    f.is_folder && !is_selected && state.dir_bookmarks.contains(&f.path);
-                let file_type = if f.is_folder {
-                    None
-                } else {
-                    file_icons::file_type(&f.path)
-                };
-
-                let mut color = None;
-                if f.is_folder {
-                    if bookmarked && !dark {
-                        color = Some(BOOKMARKED_TEXT);
-                    }
-                    // Same color this folder has in any path shown elsewhere.
-                    let path = render_with_tilde(&f.path, home.as_deref());
-                    if let Some(c) = path_color::last_color(&path, Some("~"), dark) {
-                        color = Some(c);
-                    }
-                } else if f.is_executable {
-                    color = Some(COLOR_EXECUTABLE);
-                } else if let Some(t) = file_type {
-                    color = Some(t.name_color(dark));
-                }
+                let EntryLook {
+                    is_selected,
+                    bookmarked,
+                    file_type,
+                    color,
+                } = look(f);
                 let text = |s: &str| {
                     let rich = RichText::new(s).monospace();
                     match color {
@@ -1059,29 +1174,13 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
                 if let (Some(t), Some(slot)) = (file_type, out.rect(file_icon_id)) {
                     file_icons::paint(ui, slot, t);
                 }
-                let resp = out.response;
-                let is_lead = lead == Some(f.path.as_path());
-                if is_lead && search_changed {
-                    resp.scroll_to_me(Some(Align::TOP));
-                } else if is_lead && arrow_moved {
-                    resp.scroll_to_me(None);
-                }
-
-                let only_selected = is_selected && selected.len() == 1;
-                let row_file = RowFile {
-                    path: &f.path,
-                    is_folder: f.is_folder,
-                    tab_distro: tab_distro.as_deref(),
-                };
-                if let Some(a) = row_action(ui, &resp, row_file, only_selected) {
-                    action = Some(a);
-                }
+                respond(ui, &out.response, f, is_selected);
             };
 
             // As many columns as fit a name of the set length each, filled
             // down like `ls`, so the folders stay together at the top left.
             let min_width = name_len as f32 * char_width + row_extra;
-            ui::list_columns(ui, &state.ui.browser_files_filter, min_width, row)
+            ui::list_columns(ui, items, min_width, row)
         })
         .inner;
     state.ui.files_columns = columns;
@@ -1091,7 +1190,133 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
         Some(false) => state.ui.rename = None,
         None => {}
     }
-    apply_row_action(state, ui, action);
+    apply_row_action(state, ui, action.or(background));
+}
+
+/// How a Files entry is drawn, in either view.
+struct EntryLook {
+    is_selected: bool,
+    /// A bookmarked folder, not selected, drawn on the Recent dirs green.
+    bookmarked: bool,
+    file_type: Option<file_icons::FileType>,
+    /// Its name's color, if not the default.
+    color: Option<Color32>,
+}
+
+/// The icon grid's measures, from the font: about Explorer's Medium icons.
+struct IconGrid {
+    /// An icon's height.
+    icon: f32,
+    /// Space around a tile's icon and name.
+    pad: f32,
+    tile: Vec2,
+    font: FontId,
+}
+
+impl IconGrid {
+    fn new(ui: &Ui) -> Self {
+        let font = TextStyle::Body.resolve(ui.style());
+        let row = ui.text_style_height(&TextStyle::Body);
+        let icon = (3.8 * font.size).round();
+        let pad = (0.3 * font.size).round();
+        // Two lines of name under the icon.
+        let tile = egui::vec2((1.7 * icon).round(), 3. * pad + icon + 2. * row);
+
+        Self {
+            icon,
+            pad,
+            tile,
+            font,
+        }
+    }
+
+    /// Lay `items` out in rows of tiles, filled across as Explorer's are,
+    /// drawing each with `tile`. Returns how many fit across.
+    fn show(&self, ui: &mut Ui, items: &[usize], mut tile: impl FnMut(&mut Ui, usize)) -> usize {
+        ui.spacing_mut().item_spacing = egui::vec2(2., 2.);
+        let columns = ui::list_column_count(ui, self.tile.x);
+
+        for row in items.chunks(columns) {
+            ui.horizontal(|ui| {
+                for &i in row {
+                    tile(ui, i);
+                }
+            });
+        }
+
+        columns
+    }
+
+    /// Paint `f`'s tile in `rect`: its highlight, icon, and `with_name`, its
+    /// name, wrapped to two lines. Returns where the name goes, and whether
+    /// it was cut short.
+    fn paint_tile(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        resp: &Response,
+        f: &BrowserFile,
+        look: &EntryLook,
+        with_name: bool,
+    ) -> (Rect, bool) {
+        let icon_rect = Rect::from_min_size(
+            rect.min + egui::vec2(0., self.pad),
+            egui::vec2(rect.width(), self.icon),
+        );
+        let name_rect = Rect::from_min_max(
+            egui::pos2(rect.left() + self.pad, icon_rect.bottom() + self.pad),
+            egui::pos2(rect.right() - self.pad, rect.bottom() - self.pad),
+        );
+        if !ui.is_rect_visible(rect) {
+            return (name_rect, false);
+        }
+
+        // As a selectable button's frame.
+        let visuals = ui.style().interact_selectable(resp, look.is_selected);
+        if look.is_selected || look.bookmarked || resp.hovered() {
+            let fill = if look.bookmarked {
+                bookmarked_fill(ui.visuals().dark_mode)
+            } else {
+                visuals.weak_bg_fill
+            };
+            ui.painter().rect(
+                rect,
+                visuals.corner_radius,
+                fill,
+                visuals.bg_stroke,
+                StrokeKind::Inside,
+            );
+        }
+
+        if f.is_folder {
+            file_icons::paint_folder(ui, icon_rect, self.icon);
+        } else {
+            file_icons::paint_large(ui, icon_rect, look.file_type, self.icon);
+        }
+
+        if !with_name {
+            return (name_rect, false);
+        }
+
+        let color = look.color.unwrap_or_else(|| visuals.text_color());
+        let mut job = LayoutJob::single_section(
+            f.disp_name.clone(),
+            TextFormat::simple(self.font.clone(), color),
+        );
+        job.wrap = TextWrapping {
+            max_width: name_rect.width(),
+            max_rows: 2,
+            ..Default::default()
+        };
+        job.halign = Align::Center;
+        let galley = ui.painter().layout_job(job);
+        let elided = galley.elided;
+        // Centered on this x, with `halign`.
+        let pos = egui::pos2(name_rect.center().x, name_rect.top());
+        ui.painter().galley(pos, galley, color);
+
+        (name_rect, elided)
+    }
 }
 
 /// What a click, drag or drop on a Files row asks for (in the listing, or
@@ -2071,51 +2296,91 @@ pub(super) fn drag_autoscroll(ui: &Ui) {
     ui.ctx().request_repaint();
 }
 
+/// Toggles the listing between compact rows and a grid of large icons.
+fn view_toggle(ui: &mut Ui, icons: &mut bool) {
+    let hover = if *icons {
+        "Showing large icons. Click for a compact list."
+    } else {
+        "Showing a compact list. Click for large icons."
+    };
+
+    if ui
+        .add(Button::selectable(*icons, "▦"))
+        .on_hover_text(hover)
+        .clicked()
+    {
+        *icons = !*icons;
+    }
+}
+
 fn sort_buttons(new_sort: &mut Option<FileSort>, files_sort: FileSort, ui: &mut Ui) {
     // The listing's order. Clicking the current one reverses it.
     let current = files_sort;
 
-    ui.horizontal_wrapped(|ui| {
-        for key in SortKey::ALL {
-            let on = current.key == key;
-            let label = match (on, current.descending) {
-                (true, false) => format!("{} ⬆", key.label()),
-                (true, true) => format!("{} ⬇", key.label()),
-                (false, _) => key.label().to_owned(),
-            };
+    for key in SortKey::ALL {
+        let on = current.key == key;
+        let label = match (on, current.descending) {
+            (true, false) => format!("{} ⬆", key.label()),
+            (true, true) => format!("{} ⬇", key.label()),
+            (false, _) => key.label().to_owned(),
+        };
 
-            let hover = if on {
-                format!("{}. Click to reverse the order.", key.hover())
+        let hover = if on {
+            format!("{}. Click to reverse the order.", key.hover())
+        } else {
+            key.hover().to_owned()
+        };
+
+        if ui
+            .add(Button::selectable(on, label))
+            .on_hover_text(hover)
+            .clicked()
+        {
+            let descending = if on {
+                !current.descending
             } else {
-                key.hover().to_owned()
+                key.default_descending()
             };
 
-            if ui
-                .add(Button::selectable(on, label))
-                .on_hover_text(hover)
-                .clicked()
-            {
-                let descending = if on {
-                    !current.descending
-                } else {
-                    key.default_descending()
-                };
-
-                *new_sort = Some(FileSort { key, descending });
-            }
+            *new_sort = Some(FileSort { key, descending });
         }
-    });
+    }
 }
 
 /// The edit box that stands in for a Files row while it's being renamed.
 /// Returns `Some(true)` once editing ends with Enter or a click elsewhere,
 /// and `Some(false)` if Escape cancelled it.
 pub fn rename_box(ui: &mut Ui, r: &mut FileRename, is_folder: bool) -> Option<bool> {
-    // Not derived from `ui`'s id, so it survives the row moving between the
-    // list's columns (e.g. when a refresh changes the row count).
-    let id = egui::Id::new("file_rename");
     let icon = is_folder.then_some("📁");
-    name_box(ui, id, icon, &mut r.name, &mut r.focused, !is_folder, "")
+    name_box(
+        ui,
+        rename_id(),
+        icon,
+        &mut r.name,
+        &mut r.focused,
+        !is_folder,
+        "",
+    )
+}
+
+/// [rename_box], under an icon grid tile's icon.
+fn tile_rename_box(ui: &mut Ui, r: &mut FileRename, is_folder: bool) -> Option<bool> {
+    name_box(
+        ui,
+        rename_id(),
+        None,
+        &mut r.name,
+        &mut r.focused,
+        !is_folder,
+        "",
+    )
+}
+
+/// Not derived from a `ui`'s id, so a rename survives its row moving
+/// between the list's columns (e.g. when a refresh changes the row count),
+/// or between views.
+fn rename_id() -> Id {
+    Id::new("file_rename")
 }
 
 /// The edit box above the Files listing where a new folder or file is

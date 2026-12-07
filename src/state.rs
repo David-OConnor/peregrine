@@ -150,6 +150,9 @@ pub struct StateUi {
     /// The Files-panel listing's order, picked with the Name / Modified /
     /// Type / Size buttons. Not persisted.
     pub files_sort: FileSort,
+    /// Files listing shown as a grid of large icons, rather than compact
+    /// rows. Persisted.
+    pub files_icons: bool,
     /// Files-panel text filter: case-insensitive substring match against
     /// entry names. Empty = show everything. Cleared when the listing moves
     /// to a different directory (see [State::refresh_browser_files]).
@@ -184,8 +187,8 @@ pub struct StateUi {
     /// which copies or cuts its selected rows unless egui copied text for it
     /// instead (see `ui::clipboard::capture`).
     pub files_copy_pending: Option<bool>,
-    /// How many columns the Files listing was last laid out in, for the
-    /// arrow keys to move across.
+    /// How many columns the Files listing (or its icon grid) was last laid
+    /// out in, for the arrow keys to move across.
     pub files_columns: usize,
     /// Files rows dragged out of the window, while the OS has them on a
     /// thread of its own (Linux; see [crate::drag_out]). Not persisted.
@@ -331,6 +334,7 @@ impl Default for StateUi {
             show_hidden_attr: true,
             show_dotfiles: true,
             files_sort: FileSort::default(),
+            files_icons: false,
             files_search: String::new(),
             browser_files_filter: Vec::new(),
             rename: None,

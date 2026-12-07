@@ -1,6 +1,7 @@
 //! Icons for the Files listing's rows: a small picture to the left of a
 //! file's name, where a folder has its 📁, and the color the name is drawn
-//! in. Only common text, code, config and image files are recognized, by
+//! in. The icon grid draws the same, larger, with a folder and a blank page
+//! of its own. Only common text, code, config and image files are recognized, by
 //! extension or, for a few, by whole name; any other file gets an empty
 //! space the icon's size, so the names still line up.
 //!
@@ -36,6 +37,8 @@ enum Icon {
     Config,
     /// A framed picture.
     Image,
+    /// A plain page, for a file of no known type (grid only).
+    Blank,
 }
 
 /// File types by extension (lowercase): each one's icon, and its color as
@@ -122,6 +125,14 @@ const TEXT_NAME_LIGHT: Color32 = Color32::from_rgb(0x1A, 0x62, 0xB4);
 const IMAGE_NAME_DARK: Color32 = Color32::from_rgb(0xE0, 0x7C, 0xE0);
 const IMAGE_NAME_LIGHT: Color32 = Color32::from_rgb(0xA0, 0x27, 0x9A);
 
+/// A blank page's outline, before [legible].
+const BLANK: Color32 = Color32::from_gray(0x90);
+
+/// A grid folder's back, front, and the paper between, as Explorer's.
+const FOLDER_BACK: Color32 = Color32::from_rgb(0xE8, 0xA3, 0x3D);
+const FOLDER_FRONT: Color32 = Color32::from_rgb(0xFF, 0xCB, 0x52);
+const FOLDER_PAPER: Color32 = Color32::from_gray(0xF6);
+
 /// How far an icon's lines must stand out from the panel, as a WCAG
 /// contrast ratio: the 3:1 asked of icons and other non-text graphics.
 const MIN_CONTRAST: f32 = 3.0;
@@ -176,35 +187,90 @@ pub(super) fn slot_size(ui: &Ui) -> Vec2 {
 
 /// Paint `t`'s icon centered in `slot`, a space of [slot_size].
 pub(super) fn paint(ui: &Ui, slot: Rect, t: FileType) {
+    // Sized by the font, as the 📁 is.
+    let size = TextStyle::Monospace.resolve(ui.style()).size;
+
+    paint_icon(ui, slot, t, size, false);
+}
+
+/// Paint the grid icon for a file of type `t`, or a blank page for `None`,
+/// `size` tall and centered in `rect`. Pages are filled, as Explorer's are.
+pub(super) fn paint_large(ui: &Ui, rect: Rect, t: Option<FileType>, size: f32) {
+    let t = t.unwrap_or(FileType {
+        icon: Icon::Blank,
+        color: BLANK,
+    });
+
+    paint_icon(ui, rect, t, size, true);
+}
+
+/// Paint a grid folder `size` tall, centered in `rect`.
+pub(super) fn paint_folder(ui: &Ui, rect: Rect, size: f32) {
+    let painter = ui.painter();
+    let r = Rect::from_center_size(rect.center(), vec2(size, 0.8 * size));
+    let radius = 0.06 * size;
+    let at = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.top() + y * r.height());
+
+    // The back, with its tab at the top left.
+    painter.rect_filled(
+        Rect::from_min_max(r.min, at(0.42, 0.3)),
+        radius,
+        FOLDER_BACK,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(at(0.0, 0.12), r.max),
+        radius,
+        FOLDER_BACK,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(at(0.07, 0.2), at(0.93, 1.0)),
+        radius,
+        FOLDER_PAPER,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(at(0.0, 0.32), r.max),
+        radius,
+        FOLDER_FRONT,
+    );
+}
+
+/// Paint `t`'s icon `size` tall, centered in `slot`; with `filled`, its
+/// pages and frame filled in.
+fn paint_icon(ui: &Ui, slot: Rect, t: FileType, size: f32, filled: bool) {
     let painter = ui.painter();
     let visuals = ui.visuals();
     let bg = visuals.panel_fill;
-    // Sized by the font, as the 📁 is.
-    let size = TextStyle::Monospace.resolve(ui.style()).size;
     let color = match t.icon {
         Icon::Image => t.name_color(visuals.dark_mode),
         _ => legible(t.color, bg),
     };
-    let stroke = Stroke::new(1.0, color);
+    // 1 at the font's size, thicker in the grid.
+    let width = (size / 24.0).round().max(1.0);
+    let stroke = Stroke::new(width, color);
+    let fill = if filled {
+        visuals.extreme_bg_color
+    } else {
+        Color32::TRANSPARENT
+    };
+    let line_y = |p: Rect, y: f32| snap_line(painter, p.top() + y * p.height(), width);
 
     let mut shapes = Vec::new();
     match t.icon {
         Icon::Text => {
-            let p = page(painter, slot, size);
-            outlined_page(&mut shapes, p, stroke);
+            let p = page(painter, slot, size, width);
+            outlined_page(&mut shapes, p, stroke, fill);
             // Three lines, the last one short, as a paragraph ends.
             for (y, len) in [(0.42, 1.0), (0.6, 1.0), (0.78, 0.6)] {
-                let y = painter.round_to_pixel_center(p.top() + y * p.height());
+                let y = line_y(p, y);
                 let left = p.left() + 0.24 * p.width();
                 let right = left + len * 0.52 * p.width();
                 shapes.push(Shape::line_segment([pos2(left, y), pos2(right, y)], stroke));
             }
         }
         Icon::Code(ch) => {
-            let p = page(painter, slot, size);
-            let edge = Stroke::new(1.0, color);
+            let p = page(painter, slot, size, width);
             let fold = fold(p);
-            shapes.push(Shape::convex_polygon(page_outline(p), t.color, edge));
+            shapes.push(Shape::convex_polygon(page_outline(p), t.color, stroke));
             // The folded corner, a shade darker.
             let corner = vec![
                 pos2(p.right() - fold, p.top()),
@@ -212,7 +278,7 @@ pub(super) fn paint(ui: &Ui, slot: Rect, t: FileType) {
                 pos2(p.right(), p.top() + fold),
             ];
             let shade = t.color.lerp_to_gamma(Color32::BLACK, 0.3);
-            shapes.push(Shape::convex_polygon(corner, shade, edge));
+            shapes.push(Shape::convex_polygon(corner, shade, stroke));
 
             // Black or white, whichever reads better on the color.
             let ink = if contrast(t.color, Color32::BLACK) > contrast(t.color, Color32::WHITE) {
@@ -230,11 +296,11 @@ pub(super) fn paint(ui: &Ui, slot: Rect, t: FileType) {
             shapes.push(Shape::galley(pos, galley, ink));
         }
         Icon::Config => {
-            let p = page(painter, slot, size);
-            outlined_page(&mut shapes, p, stroke);
+            let p = page(painter, slot, size, width);
+            outlined_page(&mut shapes, p, stroke, fill);
             // Two sliders, set to different places.
             for (y, knob) in [(0.5, 0.64), (0.76, 0.36)] {
-                let y = painter.round_to_pixel_center(p.top() + y * p.height());
+                let y = line_y(p, y);
                 let (left, right) = (p.left() + 0.2 * p.width(), p.right() - 0.2 * p.width());
                 shapes.push(Shape::line_segment([pos2(left, y), pos2(right, y)], stroke));
                 let knob = pos2(p.left() + knob * p.width(), y);
@@ -243,8 +309,14 @@ pub(super) fn paint(ui: &Ui, slot: Rect, t: FileType) {
         }
         Icon::Image => {
             let size = vec2((1.05 * size).min(slot.width()), 0.8 * size);
-            let r = snap(painter, Rect::from_center_size(slot.center(), size));
-            shapes.push(Shape::rect_stroke(r, 1.5, stroke, StrokeKind::Middle));
+            let r = snap(painter, Rect::from_center_size(slot.center(), size), width);
+            shapes.push(Shape::rect_filled(r, 1.5 * width, fill));
+            shapes.push(Shape::rect_stroke(
+                r,
+                1.5 * width,
+                stroke,
+                StrokeKind::Middle,
+            ));
             let at = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.top() + y * r.height());
             // A tall hill with a lower one in front of it to the right, and
             // the sun above.
@@ -261,16 +333,22 @@ pub(super) fn paint(ui: &Ui, slot: Rect, t: FileType) {
                 color,
             ));
         }
+        Icon::Blank => {
+            let p = page(painter, slot, size, width);
+            outlined_page(&mut shapes, p, stroke, fill);
+        }
     }
     painter.extend(shapes);
 }
 
-/// A page's rect, for a font of `size`, centered in `slot`.
-fn page(painter: &Painter, slot: Rect, size: f32) -> Rect {
+/// A page's rect, for a font of `size`, centered in `slot`, for lines
+/// `width` thick.
+fn page(painter: &Painter, slot: Rect, size: f32, width: f32) -> Rect {
     let height = 0.95 * size;
     snap(
         painter,
         Rect::from_center_size(slot.center(), vec2(0.76 * height, height)),
+        width,
     )
 }
 
@@ -292,10 +370,10 @@ fn page_outline(page: Rect) -> Vec<Pos2> {
     ]
 }
 
-/// `page` drawn in outline, with the crease of its folded corner.
-fn outlined_page(shapes: &mut Vec<Shape>, page: Rect, stroke: Stroke) {
+/// `page` drawn in outline on `fill`, with the crease of its folded corner.
+fn outlined_page(shapes: &mut Vec<Shape>, page: Rect, stroke: Stroke, fill: Color32) {
     let fold = fold(page);
-    shapes.push(Shape::closed_line(page_outline(page), stroke));
+    shapes.push(Shape::convex_polygon(page_outline(page), fill, stroke));
     let crease = vec![
         pos2(page.right() - fold, page.top()),
         pos2(page.right() - fold, page.top() + fold),
@@ -304,14 +382,25 @@ fn outlined_page(shapes: &mut Vec<Shape>, page: Rect, stroke: Stroke) {
     shapes.push(Shape::line(crease, stroke));
 }
 
-/// `rect` with its edges on pixel centers, so 1-point lines along them
-/// stay sharp.
-fn snap(painter: &Painter, rect: Rect) -> Rect {
-    let p = |v: f32| painter.round_to_pixel_center(v);
+/// `rect` with its edges placed so lines `width` thick along them stay
+/// sharp (see [snap_line]).
+fn snap(painter: &Painter, rect: Rect, width: f32) -> Rect {
+    let p = |v: f32| snap_line(painter, v, width);
     Rect::from_min_max(
         pos2(p(rect.left()), p(rect.top())),
         pos2(p(rect.right()), p(rect.bottom())),
     )
+}
+
+/// `v` rounded so a line `width` thick along it stays sharp: to a pixel's
+/// center for an odd number of pixels, else to an edge.
+fn snap_line(painter: &Painter, v: f32, width: f32) -> f32 {
+    let ppp = painter.pixels_per_point();
+    if (width * ppp).round() as i32 % 2 == 1 {
+        painter.round_to_pixel_center(v)
+    } else {
+        (v * ppp).round() / ppp
+    }
 }
 
 /// `color`, blended toward white on a dark `bg` or black on a light one only
