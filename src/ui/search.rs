@@ -271,14 +271,14 @@ pub fn deep_search_results(
                             .frame_when_inactive(true);
                     }
                     let resp = ui.add(button);
-                    // A matching line's row stands for its file. These can't
-                    // be renamed in place, so none is the only one selected.
+                    // A matching line's row stands for its file.
                     let row = file_browser::RowFile {
                         path: &hit.path,
                         is_folder: hit.is_folder,
                         tab_distro,
+                        renamable: false,
                     };
-                    if let Some(a) = file_browser::row_action(ui, &resp, row, false) {
+                    if let Some(a) = file_browser::row_action(ui, &resp, row) {
                         action = Some(a);
                     }
                 }

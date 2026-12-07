@@ -65,7 +65,7 @@ A reasonably full-featured file browser, similar to your OS's. Party tricks incl
 
 The path bar at the top works like Explorer's: click any directory in the path to go there, or the `›` after it to pick one of the folders inside it. Middle-click a directory to open it in a new tab, or drop files on one to move them there. Click the empty part of the bar to type or paste a path (Tab completes folder names; a file's path selects it). If the path doesn't exist, it says which part is missing, and keeps what you typed so you can fix it.
 
-You can rename a file by selecting it, then clicking its name again. Double-clicking a file opens it in its default file handler. Broadly, the UX for selection, moving, and file operations follow conventions.
+Rename a file from its right-click menu, or with the Rename button in the details pane below the listing. Double-clicking a file opens it in its default file handler. Broadly, the UX for selection, moving, and file operations follow conventions.
 
 Drag files and folders onto a folder (or the ⬆ and shortcut buttons) to move them there; hold Ctrl to copy. Drag them out of the window to drop them on Explorer or Nautilus, the desktop, a web page's upload box, or any other program that takes files from a file manager (Windows, and Linux on X11 or Wayland).
 

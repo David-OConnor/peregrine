@@ -160,13 +160,9 @@ pub struct StateUi {
     /// Indices into `State::browser_files` matching `files_search`, kept
     /// current by [State::refresh_browser_files_filter].
     pub browser_files_filter: Vec<usize>,
-    /// The Files-panel row being renamed in place, if any.
+    /// The Files-panel entry being renamed, in its row or the details pane,
+    /// if any.
     pub rename: Option<FileRename>,
-    /// A click on the already-selected Files row, and the time (egui's
-    /// `InputState::time`) it was released. It becomes a rename once a
-    /// double-click can no longer follow, so double-clicking the selected
-    /// row still opens it. Dropped by any other press in the meantime.
-    pub rename_pending: Option<(PathBuf, f64)>,
     /// The new Files-panel folder or file being named, if any.
     pub create: Option<FileCreate>,
     /// The path being typed into the Files panel's path bar, if any.
@@ -179,10 +175,6 @@ pub struct StateUi {
     /// Set while the last click was in the Files panel, so Ctrl+C / X / V
     /// act on its files rather than on whatever else has the keyboard.
     pub files_active: bool,
-    /// Set by a press that made the Files panel active, until the next
-    /// press. A click that only activates the panel, as on a window in a
-    /// file manager, doesn't rename the selected row.
-    pub files_activating_press: bool,
     /// A Ctrl+C (`false`) or Ctrl+X (`true`) in the Files panel last frame,
     /// which copies or cuts its selected rows unless egui copied text for it
     /// instead (see `ui::clipboard::capture`).
@@ -338,13 +330,11 @@ impl Default for StateUi {
             files_search: String::new(),
             browser_files_filter: Vec::new(),
             rename: None,
-            rename_pending: None,
             create: None,
             path_edit: None,
             delete_pending: None,
             paste_conflict: None,
             files_active: false,
-            files_activating_press: false,
             files_copy_pending: None,
             files_columns: 1,
             files_drag_out: None,
@@ -382,11 +372,13 @@ pub struct FileSelection {
     pub summary: Option<SelectionSummary>,
 }
 
-/// A Files-panel row being renamed in place (see [State::start_rename]).
+/// A Files-panel entry being renamed (see [State::start_rename]).
 pub struct FileRename {
     pub path: PathBuf,
     /// The name as edited so far.
     pub name: String,
+    /// Edited in the details pane, rather than in its row.
+    pub in_details: bool,
     /// Set once the edit box has taken focus with the name selected, which
     /// happens the first frame it's drawn.
     pub focused: bool,
@@ -794,7 +786,6 @@ impl State {
         if cwd != self.browser_dir {
             self.ui.files_search.clear();
             self.ui.rename = None;
-            self.ui.rename_pending = None;
             self.ui.create = None;
             self.ui.deep_search.clear();
             self.ui.deep_search_edited = None;
@@ -1101,12 +1092,14 @@ impl State {
         });
         self.ui.deep_search_edited = None;
         self.ui.rename = None;
-        self.ui.rename_pending = None;
         self.refresh_selection();
     }
 
-    /// Swap the Files-panel row for `path` to an edit box holding its name.
-    pub fn start_rename(&mut self, path: &Path) {
+    /// Swap the name of the listed entry at `path` for an edit box holding
+    /// it: in its row, or with `in_details`, in the details pane. A rename
+    /// in progress is applied first.
+    pub fn start_rename(&mut self, path: &Path, in_details: bool) {
+        self.commit_rename();
         self.ui.rename = self
             .browser_files
             .iter()
@@ -1114,6 +1107,7 @@ impl State {
             .map(|f| FileRename {
                 path: f.path.clone(),
                 name: f.disp_name.clone(),
+                in_details,
                 focused: false,
             });
     }
@@ -1156,7 +1150,6 @@ impl State {
     /// `ui::create_box`). A rename in progress is applied first.
     pub fn start_create(&mut self, folder: bool) {
         self.commit_rename();
-        self.ui.rename_pending = None;
         self.ui.create = Some(FileCreate {
             folder,
             name: String::new(),
@@ -1386,7 +1379,6 @@ impl State {
         self.commit_rename();
         let paths = self.selected_paths();
         if !paths.is_empty() {
-            self.ui.rename_pending = None;
             self.ui.delete_pending = Some(paths);
         }
     }
@@ -1507,7 +1499,7 @@ impl State {
         if self.shown_files().contains(&path.as_path()) {
             self.select_file(&path);
             if !extracting && self.ui.files_active {
-                self.start_rename(&path);
+                self.start_rename(&path, false);
             }
         }
     }

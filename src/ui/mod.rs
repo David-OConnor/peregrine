@@ -5,9 +5,9 @@ use std::{
 };
 
 use egui::{
-    Align, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Key, KeyboardShortcut,
-    Layout, Modifiers, Panel, Rect, RichText, ScrollArea, TextFormat, TextStyle, TextWrapMode, Ui,
-    ViewportCommand, WidgetText, text::LayoutJob,
+    Align, Button, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Key,
+    KeyboardShortcut, Layout, Modifiers, Panel, Rect, RichText, ScrollArea, TextFormat, TextStyle,
+    TextWrapMode, Ui, ViewportCommand, WidgetText, text::LayoutJob,
 };
 use jiff::ZonedDateTime;
 use shell::DirList;
@@ -43,7 +43,7 @@ use crate::{
     files::{FileDetails, FolderSize, SelectionSummary, format_size, open_with_default_app},
     path_color::{self},
     render_with_tilde, run_command,
-    state::State,
+    state::{FileRename, State},
     submit_command,
     viewer::{ImagePreview, can_view},
 };
@@ -542,24 +542,38 @@ fn detail_time(t: SystemTime) -> String {
 /// Most names [file_details] lists while several rows are selected.
 const MAX_SELECTED_NAMES: usize = 200;
 
-/// The Files panel's lower pane: type, size, dates and attributes of the
-/// selected row, read when it was selected (see [FileDetails::read]). A
-/// folder's size is `folder_size`, summed on request. Under them, an image's
-/// `preview` fills the rest of the pane. While more than one row is
+/// What's asked for in [file_details].
+enum DetailsAction {
+    /// Sum up the folder's size.
+    CalculateSize,
+    /// Rename the entry, in the details pane.
+    StartRename(PathBuf),
+    /// The rename's edit box closed, applying the name (`true`) or not.
+    RenameDone(bool),
+}
+
+/// The Files panel's lower pane: name and path of the selected row, each
+/// with a Copy button, then its type, size, dates and attributes, read when
+/// it was selected (see [FileDetails::read]). The name's Rename button
+/// (offered if `can_rename`) swaps it for an edit box while `rename` is set.
+/// A folder's size is `folder_size`, summed on request. Under them, an
+/// image's `preview` fills the rest of the pane. While more than one row is
 /// selected, their `summary` instead: how many files and folders, the
 /// files' total size, when they were last modified, and their names.
-/// Returns whether the user asked for the folder's size.
+#[allow(clippy::too_many_arguments)]
 fn file_details(
     details: Option<&FileDetails>,
     folder_size: Option<&FolderSize>,
     summary: Option<&SelectionSummary>,
+    rename: Option<&mut FileRename>,
+    can_rename: bool,
     home: Option<&Path>,
     preview: &ImagePreview,
     ui: &mut Ui,
-) -> bool {
+) -> Option<DetailsAction> {
     if let Some(s) = summary {
         selection_details(s, home, ui);
-        return false;
+        return None;
     }
     let Some(d) = details else {
         ui.label(
@@ -567,10 +581,10 @@ fn file_details(
                 .italics()
                 .weak(),
         );
-        return false;
+        return None;
     };
 
-    let mut calculate = false;
+    let mut action = None;
 
     // Only as tall as the text, so the preview gets the rest; it scrolls
     // when the pane is too short for it all.
@@ -580,13 +594,37 @@ fn file_details(
         .show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
 
-            ui.label(RichText::new(&d.name).strong());
+            match rename {
+                Some(r) => {
+                    if let Some(apply) = file_browser::bare_rename_box(ui, r, d.is_folder) {
+                        action = Some(DetailsAction::RenameDone(apply));
+                    }
+                }
+                None => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&d.name).strong());
+                        copy_button(ui, &d.name, "Copy the name");
+                        let rename = ui
+                            .add_enabled(can_rename, Button::new("Rename").small())
+                            .on_disabled_hover_text("Not from Deep search results");
+                        if rename.clicked() {
+                            action = Some(DetailsAction::StartRename(d.path.clone()));
+                        }
+                    });
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(path_job(ui, &d.path, home));
+                copy_button(ui, &d.path.display().to_string(), "Copy the full path");
+            });
+            ui.add_space(DETAILS_GAP);
+
             detail_field(ui, "Type", d.type_name.clone().into());
             if let Some(size) = d.size {
                 detail_field(ui, "Size", format_size(size).into());
             }
-            if d.is_folder {
-                calculate = folder_size_field(ui, folder_size.filter(|s| s.path == d.path));
+            if d.is_folder && folder_size_field(ui, folder_size.filter(|s| s.path == d.path)) {
+                action = Some(DetailsAction::CalculateSize);
             }
             if let Some([w, h]) = preview.size() {
                 detail_field(ui, "Dimensions", format!("{w} × {h}").into());
@@ -615,12 +653,21 @@ fn file_details(
             if let Some(target) = &d.link_target {
                 detail_field(ui, "Link to", path_job(ui, target, home).into());
             }
-            detail_field(ui, "Path", path_job(ui, &d.path, home).into());
         });
     ui.add_space(4.);
     preview.show(ui);
 
-    calculate
+    action
+}
+
+/// Space under the path in [file_details], before the other fields.
+const DETAILS_GAP: f32 = 8.;
+
+/// A small Copy button that puts `text` on the clipboard.
+fn copy_button(ui: &mut Ui, text: &str, hover: &str) {
+    if ui.small_button("Copy").on_hover_text(hover).clicked() {
+        ui.ctx().copy_text(text.to_owned());
+    }
 }
 
 /// A folder's Size line in [file_details]: a button to sum it up, a spinner

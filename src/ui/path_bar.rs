@@ -477,7 +477,6 @@ fn submit(state: &mut State, ui: &Ui, mut edit: PathEdit) -> bool {
             // what was typed (`..`, `/` for `\`).
             let path = state.cwd().join(name);
             state.select_file(&path);
-            state.ui.rename_pending = None;
             true
         }
         Err(error) => {

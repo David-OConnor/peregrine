@@ -51,14 +51,12 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
         || state.ui.paste_conflict.is_some()
         || ui.memory(|m| m.top_modal_layer().is_some());
     if !modal_open && ui.input(|i| i.pointer.any_pressed()) {
-        let active = ui.rect_contains_pointer(pane_rect);
-        state.ui.files_activating_press = active && !state.ui.files_active;
-        state.ui.files_active = active;
+        state.ui.files_active = ui.rect_contains_pointer(pane_rect);
     }
 
     // Consume Enter before drawing the widgets, so the quick filter keeps
-    // focus and a selected row's button doesn't turn it into a rename click.
-    // Other text boxes (including Deep search and rename) keep their Enter.
+    // focus and a selected row's button doesn't take it as a click. Other
+    // text boxes (including Deep search and rename) keep their Enter.
     let search_id = ui.make_persistent_id(egui::IdSalt::new("files_search"));
 
     let focused = ui.memory(|m| m.focused());
@@ -97,10 +95,6 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
 
     let open_selected = (search_has_keys || list_has_keys)
         && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-
-    if open_selected {
-        state.ui.rename_pending = None;
-    }
 
     // Likewise the arrow keys, which move the selection, or with Shift,
     // extend it: Up / Down from the quick filter too, but Left / Right only
@@ -142,7 +136,6 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
 
     if list_has_keys && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
         state.select_all_files();
-        state.ui.rename_pending = None;
     }
 
     // Explorer's shortcuts for typing a path into the path bar.
@@ -161,7 +154,6 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
         && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
     {
         state.clear_file_selection();
-        state.ui.rename_pending = None;
     }
 
     // No header here, to save vertical space; it's obvious this is the file browser.
@@ -507,7 +499,6 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
 
     if unselect {
         state.clear_file_selection();
-        state.ui.rename_pending = None;
     }
 
     if delete {
@@ -588,7 +579,6 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
     }
 
     if search_changed {
-        state.ui.rename_pending = None;
         match state.shown_files().first().map(|p| p.to_path_buf()) {
             Some(path) => state.select_file(&path),
             None => state.clear_file_selection(),
@@ -618,6 +608,20 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
         .map(|d| (d.path.as_path(), d.modified));
     state.file_preview.set(ui.ctx(), image);
 
+    // A rename in the details pane of an entry it no longer shows (another
+    // row was clicked, say) is applied, as a click elsewhere would.
+    let stale_rename = state.ui.rename.as_ref().is_some_and(|r| {
+        r.in_details
+            && (state.selection.summary.is_some()
+                || state
+                    .selected_file
+                    .as_ref()
+                    .is_none_or(|d| d.path != r.path))
+    });
+    if stale_rename {
+        state.commit_rename();
+    }
+
     // Added before the list so it claims the bottom of the panel; the list
     // then fills the space left above it.
     let details_height = divider.height(ui, state.ui.files_details_split, ui::MIN_SPLIT_HEIGHT);
@@ -631,13 +635,19 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
                 state.selected_file.as_ref(),
                 state.folder_size.as_ref(),
                 state.selection.summary.as_ref(),
+                state.ui.rename.as_mut().filter(|r| r.in_details),
+                state.deep_search.is_none(),
                 home,
                 &state.file_preview,
                 ui,
             )
         });
-    if details.inner {
-        state.calculate_folder_size(ui.ctx());
+    match details.inner {
+        Some(ui::DetailsAction::CalculateSize) => state.calculate_folder_size(ui.ctx()),
+        Some(ui::DetailsAction::StartRename(p)) => state.start_rename(&p, true),
+        Some(ui::DetailsAction::RenameDone(true)) => state.commit_rename(),
+        Some(ui::DetailsAction::RenameDone(false)) => state.ui.rename = None,
+        None => {}
     }
 
     // A new folder or file being named. Outside the listing's scroll area,
@@ -904,9 +914,6 @@ fn move_selection(state: &mut State, arrows: &[(Key, bool)]) -> bool {
         moved = true;
     }
 
-    if moved {
-        state.ui.rename_pending = None;
-    }
     moved
 }
 
@@ -961,28 +968,6 @@ fn grid_arrow_target(key: Key, from: Option<usize>, len: usize, columns: usize) 
 fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: bool) {
     let home = state.home.clone();
 
-    // Explorer-style rename: a click on the already-selected row starts one,
-    // once it's clear the click isn't the first half of a double-click. Any
-    // other press in the meantime calls it off.
-    let (now, pressed) = ui.input(|i| (i.time, i.pointer.any_pressed()));
-    let dbl_click_delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
-
-    if pressed {
-        state.ui.rename_pending = None;
-    }
-
-    if let Some((path, t)) = state.ui.rename_pending.clone() {
-        let wait = t + dbl_click_delay - now;
-        if wait > 0.0 {
-            ui.ctx().request_repaint_after_secs(wait as f32);
-        } else {
-            state.ui.rename_pending = None;
-            if state.selected_file.as_ref().is_some_and(|d| d.path == path) {
-                state.start_rename(&path);
-            }
-        }
-    }
-
     let selected = &state.selection.paths;
     let lead = state.selected_file.as_ref().map(|d| d.path.as_path());
     let tab_distro = state.here().map(|h| h.distro);
@@ -1029,7 +1014,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
 
     // Scrolls the lead into view when the selection just moved, and takes
     // what an entry's `resp` was clicked, dragged or dropped on for.
-    let mut respond = |ui: &Ui, resp: &Response, f: &BrowserFile, is_selected: bool| {
+    let mut respond = |ui: &Ui, resp: &Response, f: &BrowserFile| {
         let is_lead = lead == Some(f.path.as_path());
         if is_lead && search_changed {
             resp.scroll_to_me(Some(Align::TOP));
@@ -1037,13 +1022,13 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
             resp.scroll_to_me(None);
         }
 
-        let only_selected = is_selected && selected.len() == 1;
         let row_file = RowFile {
             path: &f.path,
             is_folder: f.is_folder,
             tab_distro: tab_distro.as_deref(),
+            renamable: true,
         };
-        if let Some(a) = row_action(ui, resp, row_file, only_selected) {
+        if let Some(a) = row_action(ui, resp, row_file) {
             action = Some(a);
         }
     };
@@ -1078,7 +1063,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
                     };
 
                     let entry = look(f);
-                    let rename = state.ui.rename.as_mut().filter(|r| r.path == f.path);
+                    let rename = row_rename(&mut state.ui.rename, &f.path);
                     let sense = if rename.is_some() {
                         Sense::hover()
                     } else {
@@ -1090,7 +1075,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
 
                     if let Some(r) = rename {
                         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(name_rect));
-                        if let Some(apply) = tile_rename_box(&mut ui, r, f.is_folder) {
+                        if let Some(apply) = bare_rename_box(&mut ui, r, f.is_folder) {
                             rename_done = Some(apply);
                         }
                         return;
@@ -1110,7 +1095,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
                     } else {
                         resp
                     };
-                    respond(ui, &resp, f, entry.is_selected);
+                    respond(ui, &resp, f);
                 };
 
                 return grid.show(ui, items, tile);
@@ -1124,7 +1109,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
                     return;
                 };
 
-                if let Some(r) = state.ui.rename.as_mut().filter(|r| r.path == f.path) {
+                if let Some(r) = row_rename(&mut state.ui.rename, &f.path) {
                     if let Some(apply) = rename_box(ui, r, f.is_folder) {
                         rename_done = Some(apply);
                     }
@@ -1174,7 +1159,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
                 if let (Some(t), Some(slot)) = (file_type, out.rect(file_icon_id)) {
                     file_icons::paint(ui, slot, t);
                 }
-                respond(ui, &out.response, f, is_selected);
+                respond(ui, &out.response, f);
             };
 
             // As many columns as fit a name of the set length each, filled
@@ -1326,9 +1311,6 @@ pub(super) enum RowAction {
     List(ListAction),
     /// A plain click: select just this row.
     Select(PathBuf),
-    /// A plain click on the only row selected, which renames it once it's
-    /// clear the click isn't the first of a double-click.
-    ClickSelected(PathBuf),
     /// Ctrl+click: add the row to the selection, or take it out.
     Toggle(PathBuf),
     /// Shift+click: select from the last row clicked to this one, adding to
@@ -1354,17 +1336,13 @@ pub(super) struct RowFile<'a> {
     pub is_folder: bool,
     /// The WSL distro the tab's in, if any.
     pub tab_distro: Option<&'a str>,
+    /// Can be renamed in place: a listing row, not a Deep search hit.
+    pub renamable: bool,
 }
 
 /// What `resp`, the Files row for `row`, was clicked, dragged or dropped on
-/// for. `only_selected` says it's the one row selected. A folder takes rows
-/// dropped on it (see [drop_target]).
-pub(super) fn row_action(
-    ui: &Ui,
-    resp: &Response,
-    row: RowFile,
-    only_selected: bool,
-) -> Option<RowAction> {
+/// for. A folder takes rows dropped on it (see [drop_target]).
+pub(super) fn row_action(ui: &Ui, resp: &Response, row: RowFile) -> Option<RowAction> {
     let RowFile {
         path, is_folder, ..
     } = row;
@@ -1401,8 +1379,6 @@ pub(super) fn row_action(
             RowAction::Range(path, m.command)
         } else if m.command {
             RowAction::Toggle(path)
-        } else if only_selected {
-            RowAction::ClickSelected(path)
         } else {
             RowAction::Select(path)
         }
@@ -1451,6 +1427,8 @@ pub(super) enum MenuItem {
     Compress,
     /// Cut (`true`) or copy the selected rows.
     CutCopy(bool),
+    /// Rename the row in place.
+    Rename(PathBuf),
     /// Paste the clipboard's files into this folder, or with `None`, the
     /// tab's cwd.
     Paste(Option<PathBuf>),
@@ -1587,6 +1565,7 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
             path,
             is_folder: false,
             tab_distro,
+            ..
         }) = row
         {
             let file = || path.to_path_buf();
@@ -1708,6 +1687,13 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
                 .on_disabled_hover_text("No files on the clipboard");
             });
         }
+        if let Some(r) = row.filter(|r| r.renamable) {
+            item(
+                ui,
+                Button::new("Rename"),
+                MenuItem::Rename(r.path.to_path_buf()),
+            );
+        }
         ui.separator();
 
         item(
@@ -1764,17 +1750,6 @@ pub(super) fn apply_row_action(state: &mut State, ui: &Ui, action: Option<RowAct
     match action {
         RowAction::List(a) => ui::apply_action(state, Some(a)),
         RowAction::Select(p) => state.select_file(&p),
-        RowAction::ClickSelected(p) => {
-            // Not if the click only made the panel active, as in a file
-            // manager, nor in Deep search results, which can't be renamed in
-            // place.
-            if state.deep_search.is_none() && !state.ui.files_activating_press {
-                let now = ui.input(|i| i.time);
-                let delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
-                state.ui.rename_pending = Some((p, now));
-                ui.ctx().request_repaint_after_secs(delay as f32);
-            }
-        }
         RowAction::Toggle(p) => state.toggle_file(&p),
         RowAction::Range(p, add) => state.select_range(&p, add),
         RowAction::RightClick(p) => {
@@ -1792,6 +1767,7 @@ pub(super) fn apply_row_action(state: &mut State, ui: &Ui, action: Option<RowAct
                 MenuItem::NewFile => state.start_create(false),
                 MenuItem::Compress => state.compress_selected(ui.ctx()),
                 MenuItem::CutCopy(cut) => state.copy_selected(cut),
+                MenuItem::Rename(p) => state.start_rename(&p, false),
                 MenuItem::Paste(dest) => {
                     let dest = dest.unwrap_or_else(|| state.cwd().to_path_buf());
                     state.paste_files(dest, ui.ctx());
@@ -1912,7 +1888,6 @@ fn files_to_drag(state: &mut State, path: &Path, extend_selection: bool) -> Opti
             state.select_file(path);
         }
     }
-    state.ui.rename_pending = None;
     let paths = state.selected_paths();
     (!paths.is_empty()).then_some(FileDrag(paths))
 }
@@ -2347,6 +2322,12 @@ fn sort_buttons(new_sort: &mut Option<FileSort>, files_sort: FileSort, ui: &mut 
     }
 }
 
+/// The rename of the entry at `path` in its row, if that's where it's
+/// being renamed.
+fn row_rename<'a>(rename: &'a mut Option<FileRename>, path: &Path) -> Option<&'a mut FileRename> {
+    rename.as_mut().filter(|r| r.path == path && !r.in_details)
+}
+
 /// The edit box that stands in for a Files row while it's being renamed.
 /// Returns `Some(true)` once editing ends with Enter or a click elsewhere,
 /// and `Some(false)` if Escape cancelled it.
@@ -2363,8 +2344,9 @@ pub fn rename_box(ui: &mut Ui, r: &mut FileRename, is_folder: bool) -> Option<bo
     )
 }
 
-/// [rename_box], under an icon grid tile's icon.
-fn tile_rename_box(ui: &mut Ui, r: &mut FileRename, is_folder: bool) -> Option<bool> {
+/// [rename_box] without the icon: under an icon grid tile's, or in the
+/// details pane.
+pub(super) fn bare_rename_box(ui: &mut Ui, r: &mut FileRename, is_folder: bool) -> Option<bool> {
     name_box(
         ui,
         rename_id(),
