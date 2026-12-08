@@ -19,7 +19,7 @@ use crate::{
     },
     viewer::{
         Kind, comment,
-        editor::{Editor, delete_lines, indent},
+        editor::{Editor, delete_lines, indent, unindent},
         lsp::DocLsp,
         syntax,
     },
@@ -45,7 +45,8 @@ impl Editor {
     /// Fill the window with egui's native selection, clipboard, navigation,
     /// undo/redo and Tab indentation, with the viewer's gutter and find bar.
     /// Tab inserts a tab, or 4 spaces if `tab` is [ScratchpadTab::Spaces];
-    /// over a selection, it indents the selected lines by that.
+    /// over a selection, it indents the selected lines by that. Shift+Tab
+    /// takes a level of indentation off the caret's line, or the selected ones.
     /// Ctrl+Y deletes the line, in place of egui's redo. Ctrl+/ comments out
     /// the line, or uncomments it, in source and Markdown. With a language
     /// server, its keys too (see `lsp`); `cache` renders its docs.
@@ -93,25 +94,35 @@ impl Editor {
             let mut range = TextEdit::load_state(&ctx, id(doc))
                 .and_then(|s| s.cursor.char_range())
                 .unwrap_or_default();
-            let (deletes, comments, indents) = ui.input_mut(|i| {
+            let (deletes, comments, indents, unindents) = ui.input_mut(|i| {
                 for event in &mut i.events {
                     if let Event::Paste(text) = event {
                         *text = text.replace("\r\n", "\n");
                     }
                 }
-                // Before Tab becomes spaces. Unlike `consume_key`, leaves Shift+Tab.
-                let mut indents = 0;
-                if range.primary.index != range.secondary.index {
-                    i.events.retain(|event| {
-                        let tab = matches!(
-                            event,
-                            Event::Key { key: Key::Tab, pressed: true, modifiers, .. }
-                                if modifiers.is_none()
-                        );
-                        indents += usize::from(tab);
-                        !tab
-                    });
-                }
+                // Before Tab becomes spaces. Unlike `consume_key`, these tell
+                // Tab, Shift+Tab and Ctrl+Shift+Tab apart. egui's own
+                // Shift+Tab would delete the selection.
+                let (mut indents, mut unindents) = (0, 0);
+                let selected = range.primary.index != range.secondary.index;
+                i.events.retain(|event| {
+                    let Event::Key {
+                        key: Key::Tab,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    else {
+                        return true;
+                    };
+                    let (indent, unindent) = (
+                        selected && modifiers.is_none(),
+                        *modifiers == Modifiers::SHIFT,
+                    );
+                    indents += usize::from(indent);
+                    unindents += usize::from(unindent);
+                    !(indent || unindent)
+                });
                 if tab == ScratchpadTab::Spaces {
                     scratchpad::tab_to_spaces(&mut i.events);
                 }
@@ -119,9 +130,10 @@ impl Editor {
                     i.count_and_consume_key(Modifiers::COMMAND, Key::Y),
                     i.count_and_consume_key(Modifiers::COMMAND, Key::Slash),
                     indents,
+                    unindents,
                 )
             });
-            if deletes + comments + indents > 0 {
+            if deletes + comments + indents + unindents > 0 {
                 for _ in 0..deletes {
                     range = CCursorRange::one(CCursor::new(delete_lines(&mut self.text, range)));
                     select = Some(range);
@@ -140,6 +152,10 @@ impl Editor {
                 };
                 for _ in 0..indents {
                     range = indent(&mut self.text, range, unit);
+                    select = Some(range);
+                }
+                for _ in 0..unindents {
+                    range = unindent(&mut self.text, range, scratchpad::INDENT.len());
                     select = Some(range);
                 }
             }
