@@ -12,14 +12,15 @@
 //! - F8 / Shift+F8: the next / previous problem.
 
 use std::{
+    collections::BTreeMap,
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use egui::{
-    Area, Button, Color32, Context, Event, Frame, Galley, Id, Key, Modifiers, Order, Pos2, Rangef,
-    Rect, RichText, ScrollArea, Shape, Stroke, TextStyle, Ui, Visuals,
+    Area, Button, Color32, Context, Event, FontId, Frame, Galley, Id, Key, Modifiers, Order, Pos2,
+    Rangef, Rect, RichText, ScrollArea, Shape, Stroke, TextStyle, Ui, Visuals,
     os::OperatingSystem,
     pos2,
     text::{CCursor, CharIndex, LayoutJob, TextFormat, TextWrapping},
@@ -43,6 +44,9 @@ const HOVER_HEIGHT: f32 = 360.;
 /// The completion list's size.
 const LIST_ROWS: usize = 10;
 const LIST_WIDTH: f32 = 460.;
+
+/// A style's fonts: the popups take the editor's, at the viewer's font size.
+type TextStyles = BTreeMap<TextStyle, FontId>;
 
 /// The popup for the code under the pointer, or at the caret.
 #[derive(Default)]
@@ -836,15 +840,17 @@ impl DocLsp {
         false
     }
 
-    /// The completion list and the popup, over the text. Call after
-    /// drawing the text box. `doc` is the tab's id. `cache` renders the
-    /// docs; it's made the first time there are any.
-    pub(super) fn popups(&mut self, ctx: &Context, doc: Id, cache: &mut Option<CommonMarkCache>) {
-        self.completion_list(ctx, doc);
-        self.hover_popup(ctx, doc, cache);
+    /// The completion list and the popup, over the text, in `ui`'s fonts.
+    /// Call after drawing the text box. `doc` is the tab's id. `cache`
+    /// renders the docs; it's made the first time there are any.
+    pub(super) fn popups(&mut self, ui: &Ui, doc: Id, cache: &mut Option<CommonMarkCache>) {
+        let fonts = &ui.style().text_styles;
+
+        self.completion_list(ui.ctx(), fonts, doc);
+        self.hover_popup(ui.ctx(), fonts, doc, cache);
     }
 
-    fn completion_list(&mut self, ctx: &Context, doc: Id) {
+    fn completion_list(&mut self, ctx: &Context, fonts: &TextStyles, doc: Id) {
         let Some(c) = &mut self.completion else {
             return;
         };
@@ -857,6 +863,8 @@ impl DocLsp {
             .fixed_pos(anchor.left_bottom() + vec2(0., 2.))
             .constrain(true);
         let response = area.show(ctx, |ui| {
+            ui.style_mut().text_styles = fonts.clone();
+
             Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_width(LIST_WIDTH);
                 let font = TextStyle::Monospace.resolve(ui.style());
@@ -905,7 +913,13 @@ impl DocLsp {
         c.rect = Some(response.response.rect);
     }
 
-    fn hover_popup(&mut self, ctx: &Context, doc: Id, cache: &mut Option<CommonMarkCache>) {
+    fn hover_popup(
+        &mut self,
+        ctx: &Context,
+        fonts: &TextStyles,
+        doc: Id,
+        cache: &mut Option<CommonMarkCache>,
+    ) {
         let Some(shown) = &mut self.hover.shown else {
             return;
         };
@@ -919,6 +933,8 @@ impl DocLsp {
             .fixed_pos(anchor.left_bottom() + vec2(0., 4.))
             .constrain(true);
         let response = area.show(ctx, |ui| {
+            ui.style_mut().text_styles = fonts.clone();
+
             Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width(HOVER_WIDTH);
                 ScrollArea::vertical()

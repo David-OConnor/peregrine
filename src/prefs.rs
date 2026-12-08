@@ -31,6 +31,7 @@ pub fn save(state: &State, storage: &mut dyn Storage) {
     set_value(storage, "scratchpad_tab", &ui.scratchpad.tab);
     set_value(storage, "path_window", &ui.path_window.placement);
     set_value(storage, "viewer_window", &state.file_viewers.placement());
+    set_value(storage, "viewer_font_size", &state.file_viewers.font_size());
     set_value(
         storage,
         "language_servers",
@@ -75,6 +76,9 @@ pub fn load(state: &mut State, storage: &dyn Storage) {
     state
         .file_viewers
         .set_placement(get_value(storage, "viewer_window").flatten());
+    state
+        .file_viewers
+        .set_font_size(get_value(storage, "viewer_font_size").flatten());
     if let Some(settings) = get_value(storage, "language_servers") {
         state.file_viewers.set_lsp_settings(settings);
     }

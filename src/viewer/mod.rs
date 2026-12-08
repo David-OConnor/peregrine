@@ -185,6 +185,9 @@ pub(crate) struct Inner {
     /// Where the window last moved or resized to: it opens there next time.
     /// Saved between runs.
     pub(crate) placement: Option<Placement>,
+    /// Body text size of the tabs' contents, in points; `None` until
+    /// changed. Saved between runs.
+    pub(crate) font_size: Option<f32>,
     /// One Markdown cache for every tab: building it loads syntect's syntax
     /// and theme sets, so it's created on the first Markdown open, not at
     /// startup.
@@ -777,6 +780,16 @@ impl FileViewers {
     /// Set where the window opens, e.g. as saved by the last run.
     pub fn set_placement(&self, placement: Option<Placement>) {
         self.lock().placement = placement;
+    }
+
+    /// The tabs' font size, if changed.
+    pub fn font_size(&self) -> Option<f32> {
+        self.lock().font_size
+    }
+
+    /// Set the tabs' font size, e.g. as saved by the last run.
+    pub fn set_font_size(&self, size: Option<f32>) {
+        self.lock().font_size = size;
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Inner> {

@@ -1610,10 +1610,9 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
             };
             let in_wsl = runs.wsl_default().is_some();
 
+            // View is offered for any file, as plain text if its type is unknown.
             let viewable = viewer::can_view(path);
-            if viewable {
-                item(ui, label("View", !in_wsl), MenuItem::View(file()));
-            }
+            item(ui, label("View", viewable && !in_wsl), MenuItem::View(file()));
 
             // Second from the top, after View.
             match script {

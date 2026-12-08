@@ -1,6 +1,7 @@
 //! Ctrl + `+` / `-` and Ctrl+scroll step a font size by a point (Cmd on Mac):
 //! the terminal's ([State::font_size]) when the terminal is what's typed in or
-//! pointed at, otherwise the GUI's ([State::gui_font_size]).
+//! pointed at, otherwise the GUI's ([State::gui_font_size]). The viewer window
+//! steps its own (see [take]).
 
 use egui::{Context, Event, Id, Key, Modifiers, MouseWheelUnit, Order, Pos2};
 
@@ -37,9 +38,15 @@ pub fn handle(state: &mut State, ctx: &Context) {
 
 /// [handle] for a window of its own with no terminal in it.
 pub fn handle_gui(state: &mut State, ctx: &Context) {
+    step(state, false, take(ctx));
+}
+
+/// Take this frame's zoom keys and Ctrl+scroll, for a window with a single
+/// font size: the steps, up when positive.
+pub(crate) fn take(ctx: &Context) -> i32 {
     let steps = take_steps(ctx);
 
-    step(state, false, steps.keys + steps.wheel);
+    steps.keys + steps.wheel
 }
 
 fn step(state: &mut State, terminal: bool, n: i32) {

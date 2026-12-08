@@ -5,9 +5,9 @@
 use std::{path::Path, sync::Arc, time::Instant};
 
 use egui::{
-    Atom, Button, CentralPanel, Color32, Context, Frame, Id, Key, Margin, Modal, Modifiers, Panel,
-    Rect, RichText, ScrollArea, Sense, Shape, TextEdit, TextStyle, Ui, UiBuilder, Vec2,
-    ViewportBuilder, ViewportCommand, ViewportId,
+    Atom, Button, CentralPanel, Color32, Context, DragValue, Frame, Id, Key, Margin, Modal,
+    Modifiers, Panel, Rect, RichText, ScrollArea, Sense, Shape, TextEdit, TextStyle, Ui, UiBuilder,
+    Vec2, ViewportBuilder, ViewportCommand, ViewportId,
     emath::GuiRounding,
     os::OperatingSystem,
     pos2, scroll_area,
@@ -21,9 +21,10 @@ use crate::{
     markdown::{self, Details},
     placement::Placement,
     ui::{
-        line_edit, scratchpad,
+        DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE, line_edit, scale_panel_fonts, scratchpad,
         tab_keys::{self, TabAction},
         terminal::{TOGGLE_BOOKMARK, take_shortcut},
+        zoom,
     },
     viewer::{
         Action, Content, Doc, FileViewers, ImagePreview, Inner, Kind, MAX_BYTES, Open, Picture,
@@ -323,8 +324,10 @@ impl Inner {
             to_open,
             cache,
             servers,
+            font_size,
             ..
         } = self;
+        let font_size = font_size.get_or_insert(DEFAULT_FONT_SIZE);
         // Every tab editing source, so each keeps its problems up to date.
         servers.poll();
         for doc in docs.iter_mut() {
@@ -360,6 +363,9 @@ impl Inner {
             if step != 0 {
                 doc.navigate(&ctx, step);
             }
+        } else {
+            // An image's Ctrl+scroll zooms it instead.
+            step_font_size(font_size, zoom::take(&ctx));
         }
         // Before find's keys: it would take the box's Escape.
         doc.go_to_line(&ctx);
@@ -381,7 +387,7 @@ impl Inner {
         // ids with the tab's: each tab keeps its own scroll position.
         Panel::top(Id::new(("viewer_toolbar", id)))
             .resizable(false)
-            .show(ui, |ui| toolbar(doc, ui));
+            .show(ui, |ui| toolbar(doc, font_size, ui));
 
         let mut margin = Margin::symmetric(16, 8);
         if matches!(doc.kind, Kind::Code(_) | Kind::Text) || doc.editor.is_some() {
@@ -391,6 +397,8 @@ impl Inner {
         CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).inner_margin(margin))
             .show(ui, |ui| {
+                scale_panel_fonts(ui, *font_size);
+
                 if let Some(editor) = &mut doc.editor {
                     let (search, goto) = (&mut doc.search, &mut doc.goto);
                     editor.show(ui, doc.kind, doc.tab, search, goto, id, cache);
@@ -770,8 +778,9 @@ fn show_text(ui: &mut Ui, text: &Arc<str>, doc: &mut Doc) {
 }
 
 /// Path, notices, and the Reload / Open externally buttons, plus previous /
-/// next and zoom controls for an image, or the find bar under them for text.
-fn toolbar(doc: &mut Doc, ui: &mut Ui) {
+/// next and zoom controls for an image, or `font_size`'s controls and the
+/// find bar under them for text.
+fn toolbar(doc: &mut Doc, font_size: &mut f32, ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
         if doc.kind != Kind::Image {
             let editing = doc.editor.is_some();
@@ -857,8 +866,10 @@ fn toolbar(doc: &mut Doc, ui: &mut Ui) {
         {
             doc.request(ui.ctx(), Action::OpenExternal);
         }
-        if let Ok(Content::Image(picture)) = &doc.content {
-            zoom_controls(ui, picture, &mut doc.zoom);
+        match &doc.content {
+            Ok(Content::Image(picture)) => zoom_controls(ui, picture, &mut doc.zoom),
+            _ if doc.kind != Kind::Image => font_controls(ui, font_size),
+            _ => {}
         }
         ui.label(RichText::new(doc.path.display().to_string()).weak());
     });
@@ -886,6 +897,47 @@ fn toolbar(doc: &mut Doc, ui: &mut Ui) {
     if let Some(notice) = &doc.notice {
         ui.label(RichText::new(notice).color(ui.visuals().error_fg_color));
     }
+}
+
+/// − / + buttons for the text's font size, and the size between them, which
+/// can also be dragged or typed.
+fn font_controls(ui: &mut Ui, size: &mut f32) {
+    ui.separator();
+    if ui
+        .button("−")
+        .on_hover_text("Smaller text. Also Ctrl+scroll, or Ctrl+minus")
+        .clicked()
+    {
+        step_font_size(size, -1);
+    }
+
+    let mut val = size.round() as i32;
+    let response = ui
+        .add(
+            DragValue::new(&mut val)
+                .range(MIN_FONT_SIZE..=MAX_FONT_SIZE)
+                .speed(0.25)
+                .suffix(" pt")
+                .update_while_editing(false),
+        )
+        .on_hover_text("Font size. Drag, or click to type");
+    if response.changed() {
+        *size = val as f32;
+    }
+
+    if ui
+        .button("+")
+        .on_hover_text("Larger text. Also Ctrl+scroll, or Ctrl+plus")
+        .clicked()
+    {
+        step_font_size(size, 1);
+    }
+    ui.separator();
+}
+
+/// Step `size` by `n` points, within the app's font size limits.
+fn step_font_size(size: &mut f32, n: i32) {
+    *size = (*size + n as f32).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
 }
 
 /// Fit / 100% toggles, and the image's size and zoom.

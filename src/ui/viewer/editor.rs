@@ -228,7 +228,7 @@ impl Editor {
             (mark > 0).then(|| lsp::severity_color(&visuals, mark))
         });
         if let Some(lsp) = &mut self.lsp {
-            lsp.popups(&ctx, doc, cache);
+            lsp.popups(ui, doc, cache);
         }
         if edit.response.changed() {
             self.changed(&ctx);
