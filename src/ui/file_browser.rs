@@ -1449,6 +1449,9 @@ pub(super) enum MenuItem {
     Paste(Option<PathBuf>),
 }
 
+/// Adds a right-click menu item, and returns its response.
+type AddItem<'a> = dyn FnMut(&mut Ui, Button<'static>, MenuItem) -> Response + 'a;
+
 /// How a file runs, for its right-click menu and a double-click.
 #[derive(Clone)]
 pub(super) enum Runs {
@@ -1612,9 +1615,44 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
 
             // View is offered for any file, as plain text if its type is unknown.
             let viewable = viewer::can_view(path);
-            item(ui, label("View", viewable && !in_wsl), MenuItem::View(file()));
+            // What a double-click does goes first: View, unless the file runs.
+            let view_first = viewable && !in_wsl;
+            // Open, or Run as a double-click does.
+            let open = |ui: &mut Ui, item: &mut AddItem<'_>| match &runs {
+                Runs::InWsl(distro) => {
+                    let hover = format!("In {distro}");
+                    item(
+                        ui,
+                        label("Run", true),
+                        MenuItem::RunWsl(file(), distro.clone()),
+                    )
+                    .on_hover_text(hover);
+                }
+                Runs::WithWsl(distros) => {
+                    for distro in distros {
+                        let text = format!("Run with {distro}");
+                        item(
+                            ui,
+                            label(&text, true),
+                            MenuItem::RunWsl(file(), distro.clone()),
+                        );
+                    }
+                }
+                Runs::Native if !viewable => {
+                    item(ui, label("Run", true), MenuItem::Open(file()));
+                }
+                Runs::Native | Runs::Not => {
+                    item(ui, label("Open", !viewable), MenuItem::Open(file()))
+                        .on_hover_text("With its default program");
+                }
+            };
 
-            // Second from the top, after View.
+            if !view_first {
+                open(ui, &mut item);
+            }
+            item(ui, label("View", view_first), MenuItem::View(file()));
+
+            // After View.
             match script {
                 Runs::Native => {
                     let resp = item(ui, Button::new("Run"), MenuItem::RunScript(file(), None));
@@ -1651,25 +1689,8 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
                     item(ui, Button::new("Edit"), MenuItem::Edit(file())).on_hover_text("In Paint");
                 }
             }
-            match runs {
-                Runs::InWsl(distro) => {
-                    let hover = format!("In {distro}");
-                    item(ui, label("Run", true), MenuItem::RunWsl(file(), distro))
-                        .on_hover_text(hover);
-                }
-                Runs::WithWsl(distros) => {
-                    for distro in distros {
-                        let text = format!("Run with {distro}");
-                        item(ui, label(&text, true), MenuItem::RunWsl(file(), distro));
-                    }
-                }
-                Runs::Native if !viewable => {
-                    item(ui, label("Run", true), MenuItem::Open(file()));
-                }
-                Runs::Native | Runs::Not => {
-                    item(ui, label("Open", !viewable), MenuItem::Open(file()))
-                        .on_hover_text("With its default program");
-                }
+            if view_first {
+                open(ui, &mut item);
             }
             if files::is_zip(path) {
                 item(ui, Button::new("Extract"), MenuItem::Extract(file()))
