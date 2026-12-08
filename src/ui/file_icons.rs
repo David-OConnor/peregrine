@@ -133,6 +133,9 @@ const FOLDER_BACK: Color32 = Color32::from_rgb(0xE8, 0xA3, 0x3D);
 const FOLDER_FRONT: Color32 = Color32::from_rgb(0xFF, 0xCB, 0x52);
 const FOLDER_PAPER: Color32 = Color32::from_gray(0xF6);
 
+/// A cut item's icon opacity, ghosted as file managers show one.
+pub(super) const CUT_OPACITY: f32 = 0.4;
+
 /// How far an icon's lines must stand out from the panel, as a WCAG
 /// contrast ratio: the 3:1 asked of icons and other non-text graphics.
 const MIN_CONTRAST: f32 = 3.0;
@@ -185,28 +188,40 @@ pub(super) fn slot_size(ui: &Ui) -> Vec2 {
     folder.size()
 }
 
-/// Paint `t`'s icon centered in `slot`, a space of [slot_size].
-pub(super) fn paint(ui: &Ui, slot: Rect, t: FileType) {
+/// `ui`'s painter, ghosted with `cut` (see [CUT_OPACITY]).
+fn icon_painter(ui: &Ui, cut: bool) -> Painter {
+    let mut painter = ui.painter().clone();
+    if cut {
+        painter.multiply_opacity(CUT_OPACITY);
+    }
+
+    painter
+}
+
+/// Paint `t`'s icon centered in `slot`, a space of [slot_size]; ghosted if
+/// `cut`.
+pub(super) fn paint(ui: &Ui, slot: Rect, t: FileType, cut: bool) {
     // Sized by the font, as the 📁 is.
     let size = TextStyle::Monospace.resolve(ui.style()).size;
 
-    paint_icon(ui, slot, t, size, false);
+    paint_icon(ui, slot, t, size, false, cut);
 }
 
 /// Paint the grid icon for a file of type `t`, or a blank page for `None`,
-/// `size` tall and centered in `rect`. Pages are filled, as Explorer's are.
-pub(super) fn paint_large(ui: &Ui, rect: Rect, t: Option<FileType>, size: f32) {
+/// `size` tall and centered in `rect`; ghosted if `cut`. Pages are filled,
+/// as Explorer's are.
+pub(super) fn paint_large(ui: &Ui, rect: Rect, t: Option<FileType>, size: f32, cut: bool) {
     let t = t.unwrap_or(FileType {
         icon: Icon::Blank,
         color: BLANK,
     });
 
-    paint_icon(ui, rect, t, size, true);
+    paint_icon(ui, rect, t, size, true, cut);
 }
 
-/// Paint a grid folder `size` tall, centered in `rect`.
-pub(super) fn paint_folder(ui: &Ui, rect: Rect, size: f32) {
-    let painter = ui.painter();
+/// Paint a grid folder `size` tall, centered in `rect`; ghosted if `cut`.
+pub(super) fn paint_folder(ui: &Ui, rect: Rect, size: f32, cut: bool) {
+    let painter = icon_painter(ui, cut);
     let r = Rect::from_center_size(rect.center(), vec2(size, 0.8 * size));
     let radius = 0.06 * size;
     let at = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.top() + y * r.height());
@@ -236,8 +251,8 @@ pub(super) fn paint_folder(ui: &Ui, rect: Rect, size: f32) {
 
 /// Paint `t`'s icon `size` tall, centered in `slot`; with `filled`, its
 /// pages and frame filled in.
-fn paint_icon(ui: &Ui, slot: Rect, t: FileType, size: f32, filled: bool) {
-    let painter = ui.painter();
+fn paint_icon(ui: &Ui, slot: Rect, t: FileType, size: f32, filled: bool, cut: bool) {
+    let painter = &icon_painter(ui, cut);
     let visuals = ui.visuals();
     let bg = visuals.panel_fill;
     let color = match t.icon {

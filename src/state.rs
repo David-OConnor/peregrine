@@ -29,7 +29,7 @@ use crate::{
     dir_watch::DirWatch,
     drag_out,
     files::{
-        self, Delete, FileDetails, FileSort, FolderSize, SelectionSummary, ZipJob,
+        self, Delete, FileDetails, FileSort, FilesView, FolderSize, SelectionSummary, ZipJob,
         sort_browser_files,
     },
     path_color, prefs,
@@ -150,9 +150,8 @@ pub struct StateUi {
     /// The Files-panel listing's order, picked with the Name / Modified /
     /// Type / Size buttons. Not persisted.
     pub files_sort: FileSort,
-    /// Files listing shown as a grid of large icons, rather than compact
-    /// rows. Persisted.
-    pub files_icons: bool,
+    /// How the Files listing is shown. Persisted.
+    pub files_view: FilesView,
     /// Files-panel text filter: case-insensitive substring match against
     /// entry names. Empty = show everything. Cleared when the listing moves
     /// to a different directory (see [State::refresh_browser_files]).
@@ -326,7 +325,7 @@ impl Default for StateUi {
             show_hidden_attr: true,
             show_dotfiles: true,
             files_sort: FileSort::default(),
-            files_icons: false,
+            files_view: FilesView::default(),
             files_search: String::new(),
             browser_files_filter: Vec::new(),
             rename: None,

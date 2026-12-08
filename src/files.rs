@@ -18,6 +18,7 @@ use jiff::{
     civil::DateTime,
     tz::{AmbiguousOffset, TimeZone},
 };
+use serde::{Deserialize, Serialize};
 use shell::BrowserFile;
 
 /// A confirmed deletion, moving items to the OS trash on a worker thread.
@@ -435,6 +436,16 @@ impl Default for FileSort {
             descending: false,
         }
     }
+}
+
+/// How the Files panel shows its listing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilesView {
+    /// A grid of large icons.
+    #[default]
+    LargeIcons,
+    /// Rows of text.
+    CompactText,
 }
 
 /// Order `files` as `sort` says. Folders always come first; they have no
@@ -1036,8 +1047,10 @@ pub fn shortcuts(home: Option<&Path>) -> Vec<Shortcut> {
         app_data(home),
         programs(),
     ];
+
     #[cfg(windows)]
     list.push(local_programs(home));
+
     #[cfg(not(windows))]
     list.extend([
         Shortcut {
@@ -1051,6 +1064,7 @@ pub fn shortcuts(home: Option<&Path>) -> Vec<Shortcut> {
             dir: trash_dir(home),
         },
     ]);
+
     list
 }
 

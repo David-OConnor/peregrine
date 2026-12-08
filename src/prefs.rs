@@ -22,7 +22,7 @@ pub fn save(state: &State, storage: &mut dyn Storage) {
     set_value(storage, "path_details_split", &ui.path_details_split);
     set_value(storage, "show_hidden_attr", &ui.show_hidden_attr);
     set_value(storage, "show_dotfiles", &ui.show_dotfiles);
-    set_value(storage, "files_icons", &ui.files_icons);
+    set_value(storage, "files_view", &ui.files_view);
     set_value(
         storage,
         "deep_search_names",
@@ -62,7 +62,7 @@ pub fn load(state: &mut State, storage: &dyn Storage) {
     load_into(storage, "path_details_split", &mut ui.path_details_split);
     load_into(storage, "show_hidden_attr", &mut ui.show_hidden_attr);
     load_into(storage, "show_dotfiles", &mut ui.show_dotfiles);
-    load_into(storage, "files_icons", &mut ui.files_icons);
+    load_into(storage, "files_view", &mut ui.files_view);
     load_into(
         storage,
         "deep_search_names",

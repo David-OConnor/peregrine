@@ -17,7 +17,7 @@ use crate::{
     OutType,
     clipboard::{self, OnConflict},
     drag_out,
-    files::{self, FileSort, SortKey},
+    files::{self, FileSort, FilesView, SortKey},
     path_color, render_with_tilde,
     state::{FileCreate, FileRename, State},
     ui,
@@ -223,6 +223,7 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
     // [terminal::folder_keys]). The one for the dir already shown is green.
 
     let shortcuts = files::shortcuts(home.as_deref());
+
     let cwd = state.cwd();
     let mut go_up = false;
     let mut go_back = false;
@@ -230,6 +231,7 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
     let mut go_to: Option<PathBuf> = None;
     let mut new_tab = false;
     let mut dropped: Option<FileDrop> = None;
+
     #[cfg(windows)]
     let mut open_bin = false;
 
@@ -269,6 +271,8 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
         {
             go_to = Some(root.clone());
         }
+
+        ui.add_space(20.);
 
         for (i, s) in shortcuts.into_iter().enumerate() {
             let dir = s.dir.filter(|d| d.is_dir());
@@ -476,7 +480,7 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
     });
 
     ui.horizontal_wrapped(|ui| {
-        view_toggle(ui, &mut state.ui.files_icons);
+        view_toggle(ui, &mut state.ui.files_view);
         ui.add_space(8.);
         sort_buttons(&mut new_sort, state.ui.files_sort, ui);
     });
@@ -896,10 +900,9 @@ fn move_selection(state: &mut State, arrows: &[(Key, bool)]) -> bool {
             .and_then(|d| (0..rows.len()).find(|&k| *path_at(k) == d.path));
 
         let columns = state.ui.files_columns;
-        let to = if state.ui.files_icons {
-            grid_arrow_target(key, from, rows.len(), columns)
-        } else {
-            arrow_target(key, from, rows.len(), columns)
+        let to = match state.ui.files_view {
+            FilesView::LargeIcons => grid_arrow_target(key, from, rows.len(), columns),
+            FilesView::CompactText => arrow_target(key, from, rows.len(), columns),
         };
         let Some(to) = to.filter(|&to| Some(to) != from) else {
             continue;
@@ -969,6 +972,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
     let home = state.home.clone();
 
     let selected = &state.selection.paths;
+    let cut = state.ui.clipboard.sys.cut_paths();
     let lead = state.selected_file.as_ref().map(|d| d.path.as_path());
     let tab_distro = state.here().map(|h| h.distro);
     let dark = ui.visuals().dark_mode;
@@ -1007,6 +1011,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
         EntryLook {
             is_selected,
             bookmarked,
+            cut: cut.contains(&f.path),
             file_type,
             color,
         }
@@ -1055,7 +1060,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
             }
 
             let items = &state.ui.browser_files_filter;
-            if state.ui.files_icons {
+            if state.ui.files_view == FilesView::LargeIcons {
                 let grid = IconGrid::new(ui);
                 let tile = |ui: &mut Ui, i: usize| {
                     let Some(f) = state.browser_files.get(i) else {
@@ -1119,6 +1124,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
                 let EntryLook {
                     is_selected,
                     bookmarked,
+                    cut,
                     file_type,
                     color,
                 } = look(f);
@@ -1130,10 +1136,17 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
                     }
                 };
 
-                // A folder's 📁 in its name's color, or the space a file's
-                // icon is painted in (see [file_icons]), so all the names
-                // line up.
-                let icon = if f.is_folder {
+                // A folder's 📁 in its name's color, ghosted if cut, or the
+                // space a file's icon is painted in (see [file_icons]), so
+                // all the names line up.
+                let icon = if f.is_folder && cut {
+                    let c = color.unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
+                    Atom::from(
+                        RichText::new("📁")
+                            .monospace()
+                            .color(c.gamma_multiply(file_icons::CUT_OPACITY)),
+                    )
+                } else if f.is_folder {
                     Atom::from(text("📁"))
                 } else {
                     Atom::custom(file_icon_id, icon_slot)
@@ -1157,7 +1170,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
 
                 let out = row.atom_ui(ui);
                 if let (Some(t), Some(slot)) = (file_type, out.rect(file_icon_id)) {
-                    file_icons::paint(ui, slot, t);
+                    file_icons::paint(ui, slot, t, cut);
                 }
                 respond(ui, &out.response, f);
             };
@@ -1183,6 +1196,8 @@ struct EntryLook {
     is_selected: bool,
     /// A bookmarked folder, not selected, drawn on the Recent dirs green.
     bookmarked: bool,
+    /// On the clipboard to be moved; its icon is ghosted.
+    cut: bool,
     file_type: Option<file_icons::FileType>,
     /// Its name's color, if not the default.
     color: Option<Color32>,
@@ -1274,9 +1289,9 @@ impl IconGrid {
         }
 
         if f.is_folder {
-            file_icons::paint_folder(ui, icon_rect, self.icon);
+            file_icons::paint_folder(ui, icon_rect, self.icon, look.cut);
         } else {
-            file_icons::paint_large(ui, icon_rect, look.file_type, self.icon);
+            file_icons::paint_large(ui, icon_rect, look.file_type, self.icon, look.cut);
         }
 
         if !with_name {
@@ -2272,19 +2287,25 @@ pub(super) fn drag_autoscroll(ui: &Ui) {
 }
 
 /// Toggles the listing between compact rows and a grid of large icons.
-fn view_toggle(ui: &mut Ui, icons: &mut bool) {
-    let hover = if *icons {
-        "Showing large icons. Click for a compact list."
-    } else {
-        "Showing a compact list. Click for large icons."
+fn view_toggle(ui: &mut Ui, view: &mut FilesView) {
+    let (hover, other) = match view {
+        FilesView::LargeIcons => (
+            "Showing large icons. Click for a compact list.",
+            FilesView::CompactText,
+        ),
+        FilesView::CompactText => (
+            "Showing a compact list. Click for large icons.",
+            FilesView::LargeIcons,
+        ),
     };
 
+    let icons = *view == FilesView::LargeIcons;
     if ui
-        .add(Button::selectable(*icons, "▦"))
+        .add(Button::selectable(icons, "▦"))
         .on_hover_text(hover)
         .clicked()
     {
-        *icons = !*icons;
+        *view = other;
     }
 }
 

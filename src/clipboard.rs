@@ -15,6 +15,7 @@
 //! the entry that a plain paste would give, and take in what other apps copy.
 
 use std::{
+    collections::HashSet,
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
@@ -171,6 +172,14 @@ impl SysClipboard {
     /// Whether we know the OS clipboard holds `content`.
     pub fn holds(&self, content: &Content) -> bool {
         self.seen().current.as_ref() == Some(content)
+    }
+
+    /// The files the OS clipboard holds cut, to be moved where pasted.
+    pub fn cut_paths(&self) -> HashSet<PathBuf> {
+        match &self.seen().current {
+            Some(Content::Files { paths, cut: true }) => paths.iter().cloned().collect(),
+            _ => HashSet::new(),
+        }
     }
 
     /// What other apps have copied since the last call, oldest first.
