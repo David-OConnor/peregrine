@@ -26,6 +26,8 @@ const DEFAULT_WIDTH: f32 = 220.;
 const MIN_WIDTH: f32 = 80.;
 /// The most of the Files panel's width it takes.
 const MAX_SHARE: f32 = 0.7;
+/// Each level's indent, as a share of egui's.
+const INDENT_SHARE: f32 = 0.5;
 
 /// What the tree shows, and has read.
 #[derive(Default)]
@@ -192,6 +194,7 @@ fn contents(state: &mut State, ui: &mut Ui) {
 
     // Rows butt up against each other, as the listing's.
     ui.spacing_mut().item_spacing.y = 0.;
+    ui.spacing_mut().indent *= INDENT_SHARE;
     let row_h = t.row_height.max(ui.spacing().interact_size.y);
 
     let mut scroll = ScrollArea::vertical()
@@ -312,10 +315,11 @@ fn tree_row(
     let mut end = slot.right();
     if f.is_folder {
         let mut icon = toggle.clone();
-        icon.rect = Rect::from_center_size(slot.center(), Vec2::splat(ui.spacing().icon_width));
+        let size = ui.spacing().icon_width.min(indent);
+        icon.rect = Rect::from_center_size(slot.center(), Vec2::splat(size));
         paint_default_icon(ui, if open { 1. } else { 0. }, &icon);
         // As `paint_default_icon` sizes the arrow.
-        end = slot.center().x - 0.375 * icon.rect.width() - 2.;
+        end = slot.center().x - 0.375 * size - 1.;
     }
     tree::paint_lines(ui, &row.lines, left, end, rect.y_range(), 0.);
 

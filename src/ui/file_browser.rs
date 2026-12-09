@@ -36,6 +36,9 @@ use crate::{
 const NEW_FOLDER: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::N);
 
+/// Rename the one selected row in place, as its menu's Rename does.
+const RENAME: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F6);
+
 /// Primary component for the file browser pane.
 pub(super) fn draw(state: &mut State, ui: &mut Ui) {
     // Measured before anything is laid out, so the details pane's share is
@@ -392,6 +395,14 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
         && !egui::Popup::is_any_open(ui.ctx())
         && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete));
 
+    // Not from Deep search results, which can't be renamed in place.
+    let rename = (search_has_keys || list_has_keys)
+        && state.deep_search.is_none()
+        && state.selection.summary.is_none()
+        && state.selected_file.is_some()
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.input_mut(|i| i.consume_shortcut(&RENAME));
+
     ui.horizontal_wrapped(|ui| {
         let mut toggle = |ui: &mut Ui, on: &mut bool, label: &str, what: &str| {
             let hover = if *on {
@@ -508,6 +519,10 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
 
     if delete {
         state.request_delete_selected();
+    }
+
+    if rename && let Some(path) = state.selected_file.as_ref().map(|d| d.path.clone()) {
+        state.start_rename(&path, false);
     }
 
     // The same from the keyboard, while this pane has it: it was clicked
@@ -1776,7 +1791,7 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
         if let Some(r) = row.filter(|r| r.renamable) {
             item(
                 ui,
-                Button::new("Rename"),
+                Button::new("Rename").shortcut_text(ui.ctx().format_shortcut(&RENAME)),
                 MenuItem::Rename(r.path.to_path_buf()),
             );
         }
