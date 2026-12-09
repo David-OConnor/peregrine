@@ -331,8 +331,9 @@ fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use egui::text::CCursor;
+
+    use super::*;
 
     /// `unindent` over chars `from..to` of `text`: the text, and the
     /// selection after, as chars.

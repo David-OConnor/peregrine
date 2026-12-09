@@ -24,7 +24,7 @@ use crate::{
     ui::{
         ListAction,
         dirs::{BOOKMARKED_TEXT, bookmarked_fill},
-        file_icons, path_bar, search, terminal,
+        file_icons, file_tree, path_bar, search, terminal,
     },
     viewer,
     wsl::{self, Here},
@@ -481,6 +481,7 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
 
     ui.horizontal_wrapped(|ui| {
         view_toggle(ui, &mut state.ui.files_view);
+        tree_toggle(ui, &mut state.ui.files_tree);
         ui.add_space(8.);
         sort_buttons(&mut new_sort, state.ui.files_sort, ui);
     });
@@ -653,6 +654,9 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
         Some(ui::DetailsAction::RenameDone(false)) => state.ui.rename = None,
         None => {}
     }
+
+    // Left of the listing, above the details pane.
+    file_tree::draw(state, ui);
 
     // A new folder or file being named. Outside the listing's scroll area,
     // so it stays in view.
@@ -983,38 +987,15 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
 
     let look = |f: &BrowserFile| {
         let is_selected = selected.contains(&f.path);
-        // A bookmarked folder is drawn on the same green as in Recent dirs,
-        // unless it's selected so the selection shows.
-        let bookmarked = f.is_folder && !is_selected && state.dir_bookmarks.contains(&f.path);
-        let file_type = if f.is_folder {
-            None
-        } else {
-            file_icons::file_type(&f.path)
-        };
-
-        let mut color = None;
-        if f.is_folder {
-            if bookmarked && !dark {
-                color = Some(BOOKMARKED_TEXT);
-            }
-            // Same color this folder has in any path shown elsewhere.
-            let path = render_with_tilde(&f.path, home.as_deref());
-            if let Some(c) = path_color::last_color(&path, Some("~"), dark) {
-                color = Some(c);
-            }
-        } else if f.is_executable {
-            color = Some(COLOR_EXECUTABLE);
-        } else if let Some(t) = file_type {
-            color = Some(t.name_color(dark));
-        }
-
-        EntryLook {
+        let cut = cut.contains(&f.path);
+        EntryLook::new(
+            f,
             is_selected,
-            bookmarked,
-            cut: cut.contains(&f.path),
-            file_type,
-            color,
-        }
+            cut,
+            &state.dir_bookmarks,
+            home.as_deref(),
+            dark,
+        )
     };
 
     // Scrolls the lead into view when the selection just moved, and takes
@@ -1038,13 +1019,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
         }
     };
 
-    let icon_slot = file_icons::slot_size(ui);
-    let file_icon_id = Id::new("file_icon");
-
-    // A row's width besides its name: the icon, the gap after it, and the
-    // button's padding.
-    let char_width = ui::chars_width(ui, TextStyle::Monospace, 1.);
-    let row_extra = icon_slot.x + ui.spacing().icon_spacing + 2. * ui.spacing().button_padding.x;
+    let measure = RowMeasure::new(ui);
     let name_len = state.file_name_len;
 
     let columns = ScrollArea::vertical()
@@ -1121,63 +1096,13 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
                     return;
                 }
 
-                let EntryLook {
-                    is_selected,
-                    bookmarked,
-                    cut,
-                    file_type,
-                    color,
-                } = look(f);
-                let text = |s: &str| {
-                    let rich = RichText::new(s).monospace();
-                    match color {
-                        Some(c) => rich.color(c),
-                        None => rich,
-                    }
-                };
-
-                // A folder's 📁 in its name's color, ghosted if cut, or the
-                // space a file's icon is painted in (see [file_icons]), so
-                // all the names line up.
-                let icon = if f.is_folder && cut {
-                    let c = color.unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
-                    Atom::from(
-                        RichText::new("📁")
-                            .monospace()
-                            .color(c.gamma_multiply(file_icons::CUT_OPACITY)),
-                    )
-                } else if f.is_folder {
-                    Atom::from(text("📁"))
-                } else {
-                    Atom::custom(file_icon_id, icon_slot)
-                };
-                // Cut in the middle to the set length, or to what fits in a
-                // narrower column.
-                let fits = ((ui.available_width() - row_extra) / char_width).max(0.) as usize;
-                let name = text(&truncate_middle(&f.disp_name, name_len.min(fits)));
-                let name = name.atom_shrink(true);
-
-                // Full width so the whole row is clickable and the selection
-                // highlight spans the column. The details pane shows the full
-                // name.
-                let mut row = Button::selectable(is_selected, (icon, name))
-                    .truncate()
-                    .sense(Sense::click_and_drag())
-                    .min_size(egui::vec2(ui.available_width(), 0.0));
-                if bookmarked {
-                    row = row.fill(bookmarked_fill(dark)).frame_when_inactive(true);
-                }
-
-                let out = row.atom_ui(ui);
-                if let (Some(t), Some(slot)) = (file_type, out.rect(file_icon_id)) {
-                    file_icons::paint(ui, slot, t, cut);
-                }
-                respond(ui, &out.response, f);
+                let resp = entry_row(ui, &measure, f, &f.disp_name, &look(f), name_len);
+                respond(ui, &resp, f);
             };
 
             // As many columns as fit a name of the set length each, filled
             // down like `ls`, so the folders stay together at the top left.
-            let min_width = name_len as f32 * char_width + row_extra;
+            let min_width = name_len as f32 * measure.char_width + measure.extra;
             ui::list_columns(ui, items, min_width, row)
         })
         .inner;
@@ -1191,8 +1116,8 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
     apply_row_action(state, ui, action.or(background));
 }
 
-/// How a Files entry is drawn, in either view.
-struct EntryLook {
+/// How a Files entry is drawn, in either view, or the tree.
+pub(super) struct EntryLook {
     is_selected: bool,
     /// A bookmarked folder, not selected, drawn on the Recent dirs green.
     bookmarked: bool,
@@ -1201,6 +1126,132 @@ struct EntryLook {
     file_type: Option<file_icons::FileType>,
     /// Its name's color, if not the default.
     color: Option<Color32>,
+}
+
+impl EntryLook {
+    /// `f`'s look when `is_selected`, and `cut` to the clipboard.
+    /// `bookmarks` are the bookmarked dirs.
+    pub(super) fn new(
+        f: &BrowserFile,
+        is_selected: bool,
+        cut: bool,
+        bookmarks: &[PathBuf],
+        home: Option<&Path>,
+        dark: bool,
+    ) -> Self {
+        // A bookmarked folder is drawn on the same green as in Recent dirs,
+        // unless it's selected so the selection shows.
+        let bookmarked = f.is_folder && !is_selected && bookmarks.contains(&f.path);
+        let file_type = if f.is_folder {
+            None
+        } else {
+            file_icons::file_type(&f.path)
+        };
+
+        let mut color = None;
+        if f.is_folder {
+            if bookmarked && !dark {
+                color = Some(BOOKMARKED_TEXT);
+            }
+            // Same color this folder has in any path shown elsewhere.
+            let path = render_with_tilde(&f.path, home);
+            if let Some(c) = path_color::last_color(&path, Some("~"), dark) {
+                color = Some(c);
+            }
+        } else if f.is_executable {
+            color = Some(COLOR_EXECUTABLE);
+        } else if let Some(t) = file_type {
+            color = Some(t.name_color(dark));
+        }
+
+        Self {
+            is_selected,
+            bookmarked,
+            cut,
+            file_type,
+            color,
+        }
+    }
+}
+
+/// Measures of an [entry_row], from the font.
+pub(super) struct RowMeasure {
+    icon_slot: Vec2,
+    char_width: f32,
+    /// A row's width besides its name: the icon, the gap after it, and the
+    /// button's padding.
+    extra: f32,
+}
+
+impl RowMeasure {
+    pub(super) fn new(ui: &Ui) -> Self {
+        let icon_slot = file_icons::slot_size(ui);
+        let s = ui.spacing();
+
+        Self {
+            icon_slot,
+            char_width: ui::chars_width(ui, TextStyle::Monospace, 1.),
+            extra: icon_slot.x + s.icon_spacing + 2. * s.button_padding.x,
+        }
+    }
+}
+
+/// A compact list or tree row for `f`: its icon, then `name`, cut in the
+/// middle to `max_len` chars, or what fits in `ui`'s width. As wide as that,
+/// so the whole row is clickable and the selection highlight spans it.
+pub(super) fn entry_row(
+    ui: &mut Ui,
+    m: &RowMeasure,
+    f: &BrowserFile,
+    name: &str,
+    look: &EntryLook,
+    max_len: usize,
+) -> Response {
+    let file_icon_id = Id::new("file_icon");
+    let text = |s: &str| {
+        let rich = RichText::new(s).monospace();
+        match look.color {
+            Some(c) => rich.color(c),
+            None => rich,
+        }
+    };
+
+    // A folder's 📁 in its name's color, ghosted if cut, or the space a
+    // file's icon is painted in (see [file_icons]), so all the names line up.
+    let icon = if f.is_folder && look.cut {
+        let c = look
+            .color
+            .unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
+        Atom::from(
+            RichText::new("📁")
+                .monospace()
+                .color(c.gamma_multiply(file_icons::CUT_OPACITY)),
+        )
+    } else if f.is_folder {
+        Atom::from(text("📁"))
+    } else {
+        Atom::custom(file_icon_id, m.icon_slot)
+    };
+
+    let fits = ((ui.available_width() - m.extra) / m.char_width).max(0.) as usize;
+    let name = text(&truncate_middle(name, max_len.min(fits))).atom_shrink(true);
+
+    let mut row = Button::selectable(look.is_selected, (icon, name))
+        .truncate()
+        .sense(Sense::click_and_drag())
+        .min_size(egui::vec2(ui.available_width(), 0.0));
+    if look.bookmarked {
+        row = row
+            .fill(bookmarked_fill(ui.visuals().dark_mode))
+            .frame_when_inactive(true);
+    }
+
+    let out = row.atom_ui(ui);
+    if let (Some(t), Some(slot)) = (look.file_type, out.rect(file_icon_id)) {
+        file_icons::paint(ui, slot, t, look.cut);
+    }
+
+    out.response
 }
 
 /// The icon grid's measures, from the font: about Explorer's Medium icons.
@@ -1409,7 +1460,7 @@ pub(super) fn row_action(ui: &Ui, resp: &Response, row: RowFile) -> Option<RowAc
 /// right-click, which opens its menu.
 pub(super) fn background_action(ui: &Ui) -> Option<RowAction> {
     let resp = ui.interact(
-        ui.clip_rect(),
+        view_rect(ui),
         ui.id().with("files_background"),
         Sense::click(),
     );
@@ -2285,7 +2336,7 @@ pub(super) fn drag_autoscroll(ui: &Ui) {
         return;
     };
 
-    let view = ui.clip_rect();
+    let view = view_rect(ui);
     let edge = 1.5 * ui.text_style_height(&TextStyle::Monospace);
     if !view.x_range().contains(pos.x) {
         return;
@@ -2304,6 +2355,12 @@ pub(super) fn drag_autoscroll(ui: &Ui) {
 
     ui.scroll_with_delta(egui::vec2(0.0, 12.0 * depth * dt));
     ui.ctx().request_repaint();
+}
+
+/// The visible part of a vertical [ScrollArea]'s contents, `ui`. Its clip
+/// rect alone spans the whole panel across, the tree included.
+fn view_rect(ui: &Ui) -> Rect {
+    ui.clip_rect().intersect(ui.max_rect())
 }
 
 /// Toggles the listing between compact rows and a grid of large icons.
@@ -2326,6 +2383,23 @@ fn view_toggle(ui: &mut Ui, view: &mut FilesView) {
         .clicked()
     {
         *view = other;
+    }
+}
+
+/// Shows or hides the tree left of the listing.
+fn tree_toggle(ui: &mut Ui, shown: &mut bool) {
+    let hover = if *shown {
+        "Showing the folder tree. Click to hide it."
+    } else {
+        "Show a folder tree beside the listing."
+    };
+
+    if ui
+        .add(Button::selectable(*shown, "🌲"))
+        .on_hover_text(hover)
+        .clicked()
+    {
+        *shown = !*shown;
     }
 }
 

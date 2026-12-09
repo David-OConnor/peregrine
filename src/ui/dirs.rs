@@ -20,7 +20,10 @@ use crate::{
     render_with_tilde,
     state::State,
     ui,
-    ui::{ListAction, file_browser, search, terminal},
+    ui::{
+        ListAction, file_browser, search, terminal,
+        tree::{self, TreeRow},
+    },
 };
 
 /// Default max displayed length (in characters) of a Bookmarks / Recent dirs
@@ -372,17 +375,9 @@ fn dir_col_width(ui: &Ui, prefix_chars: usize, label_chars: usize, buttons: &[ch
     ui::chars_width(ui, TextStyle::Button, (prefix_chars + label_chars) as f32) + glyphs + extra
 }
 
-/// A row of the Bookmarks panel, in [sort_bookmarks]'s order.
-#[derive(Clone, Debug)]
-pub struct BookmarkRow {
-    /// Index into [State::dir_bookmarks].
-    pub i: usize,
-    /// One per level this row is nested, outermost first: whether the
-    /// bookmark at that level of its path (an ancestor, or for the last, this
-    /// one) has a sibling below. Draws the tree's `│` at that level, and `├`
-    /// rather than `└` at the last. Empty at the top level.
-    pub lines: Vec<bool>,
-}
+/// A row of the Bookmarks panel, in [sort_bookmarks]'s order. Its item is
+/// an index into [State::dir_bookmarks].
+pub type BookmarkRow = TreeRow<usize>;
 
 /// The order the Bookmarks panel lists `bookmarks` in for `sort`. A bookmark
 /// whose parent dir is also bookmarked is nested under it, among its siblings
@@ -453,69 +448,7 @@ pub fn sort_bookmarks(
         }
     }
 
-    let mut rows = Vec::with_capacity(bookmarks.len());
-    push_bookmark_rows(&top, &children, false, &mut Vec::new(), &mut rows);
-
-    rows
-}
-
-/// Add `siblings` and, under each, its `children`, to `rows`. `nested` unless
-/// they're top-level; `lines` is [BookmarkRow::lines] for their parent.
-fn push_bookmark_rows(
-    siblings: &[usize],
-    children: &[Vec<usize>],
-    nested: bool,
-    lines: &mut Vec<bool>,
-    rows: &mut Vec<BookmarkRow>,
-) {
-    for (n, &i) in siblings.iter().enumerate() {
-        if nested {
-            lines.push(n + 1 < siblings.len());
-        }
-
-        rows.push(BookmarkRow {
-            i,
-            lines: lines.clone(),
-        });
-        push_bookmark_rows(&children[i], children, true, lines, rows);
-
-        if nested {
-            lines.pop();
-        }
-    }
-}
-
-/// Draw a nested Bookmarks row's tree lines (see [BookmarkRow::lines]) in the
-/// indent left of its button. The row starts at `left`, and spans `row`
-/// vertically. `gap` is the space between rows, which the lines bridge.
-fn paint_tree_lines(ui: &Ui, lines: &[bool], left: f32, row: Rangef, gap: f32) {
-    let Some((&more, outer)) = lines.split_last() else {
-        return;
-    };
-
-    let indent = ui.spacing().indent;
-    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
-    let painter = ui.painter();
-    let top = row.min - gap / 2.;
-    let bottom = row.max + gap / 2.;
-    let mid = row.center();
-
-    let x = |level: usize| left + (level as f32 + 0.5) * indent;
-
-    // `│` for each ancestor with a sibling below.
-    for (level, _) in outer.iter().enumerate().filter(|(_, l)| **l) {
-        painter.vline(x(level), Rangef::new(top, bottom), stroke);
-    }
-
-    // `├` or `└`, then across to the button.
-    let level = outer.len();
-    let end = if more { bottom } else { mid };
-    painter.vline(x(level), Rangef::new(top, end), stroke);
-    painter.hline(
-        Rangef::new(x(level), left + lines.len() as f32 * indent - 2.),
-        mid,
-        stroke,
-    );
+    tree::flatten(&top, |i| children[i].clone())
 }
 
 /// `path`'s final name, lowercased, to sort by. A root (e.g. `C:\`), which
@@ -686,7 +619,7 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
                 let Some(entry) = sorted.get(n) else {
                     return;
                 };
-                let i = entry.i;
+                let i = entry.item;
                 let bm = &state.dir_bookmarks[i];
                 let lines: &[bool] = if nest { &entry.lines } else { &[] };
                 let left = ui.cursor().min.x;
@@ -717,7 +650,8 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
                     }
                 });
 
-                paint_tree_lines(ui, lines, left, row.response.rect.y_range(), gap);
+                let end = left + lines.len() as f32 * indent - 2.;
+                tree::paint_lines(ui, lines, left, end, row.response.rect.y_range(), gap);
 
                 let y = row.response.rect.y_range();
                 file_browser::saved_dir_drop_target(ui, drop_row_rect(ui, y, single_column), bm);

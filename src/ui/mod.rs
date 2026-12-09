@@ -19,6 +19,7 @@ mod cmd_history;
 pub mod dirs;
 mod file_browser;
 mod file_icons;
+pub mod file_tree;
 mod grid;
 pub mod line_edit;
 pub mod panes;
@@ -34,6 +35,7 @@ mod system_status;
 pub mod tab_keys;
 mod tabs;
 pub mod terminal;
+mod tree;
 pub mod viewer;
 pub mod zoom;
 

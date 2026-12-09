@@ -152,6 +152,10 @@ pub struct StateUi {
     pub files_sort: FileSort,
     /// How the Files listing is shown. Persisted.
     pub files_view: FilesView,
+    /// Show the Files panel's tree left of its listing. Persisted.
+    pub files_tree: bool,
+    /// The tree's open folders and what it's read. Not persisted.
+    pub file_tree: ui::file_tree::FileTree,
     /// Files-panel text filter: case-insensitive substring match against
     /// entry names. Empty = show everything. Cleared when the listing moves
     /// to a different directory (see [State::refresh_browser_files]).
@@ -326,6 +330,8 @@ impl Default for StateUi {
             show_dotfiles: true,
             files_sort: FileSort::default(),
             files_view: FilesView::default(),
+            files_tree: false,
+            file_tree: Default::default(),
             files_search: String::new(),
             browser_files_filter: Vec::new(),
             rename: None,
@@ -791,6 +797,7 @@ impl State {
             self.deep_search = None;
         }
         self.browser_files = read_browser_files(&cwd);
+        self.ui.file_tree.invalidate();
         self.project = Project::detect(&cwd);
         self.project_root = project_root(&cwd);
         self.browser_dir = cwd;
@@ -1992,7 +1999,7 @@ impl State {
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                let path = bookmarks[r.i].display().to_string();
+                let path = bookmarks[r.item].display().to_string();
                 needle.is_empty() || path.to_lowercase().contains(&needle)
             })
             .map(|(pos, _)| pos)
@@ -2002,7 +2009,7 @@ impl State {
     /// The `dir_bookmarks` index of the bookmark the Bookmarks panel shows as
     /// number `n`.
     pub fn bookmark_at(&self, n: usize) -> Option<usize> {
-        self.ui.bookmarks_sorted.get(n).map(|r| r.i)
+        self.ui.bookmarks_sorted.get(n).map(|r| r.item)
     }
 
     /// Mark `dir` as the most recently visited bookmark, if it's one.
@@ -2029,7 +2036,7 @@ impl State {
             .ui
             .bookmarks_sorted
             .iter()
-            .map(|r| self.dir_bookmarks[r.i].clone())
+            .map(|r| self.dir_bookmarks[r.item].clone())
             .collect();
         if from >= order.len() || to >= order.len() || from == to {
             return;
