@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::SAMPLE_INTERVAL;
+use super::{ProcessId, SAMPLE_INTERVAL};
 
 /// A stretch of a program's running time to average over.
 pub(super) struct Window {
@@ -86,6 +86,8 @@ pub struct Row {
     lowercase: Arc<str>,
     /// How many of its processes are running now.
     pub instances: u32,
+    /// Those processes.
+    pub running_now: Vec<ProcessId>,
     /// All the time it's been recorded running.
     pub running: Duration,
     pub cpu: Figures,
@@ -207,6 +209,8 @@ struct Tick {
 struct History {
     lowercase: Arc<str>,
     tick: Tick,
+    /// Its processes at the current sample.
+    running_now: Vec<ProcessId>,
     all: Usage,
     half_hour: Recent,
     minute: Recent,
@@ -217,6 +221,7 @@ impl History {
         Self {
             lowercase: name.to_lowercase().into(),
             tick: Tick::default(),
+            running_now: Vec::new(),
             all: Usage::default(),
             half_hour: Recent::new(&HALF_HOUR),
             minute: Recent::new(&MINUTE),
@@ -252,6 +257,7 @@ impl Tracker {
 
         for history in self.histories.values_mut() {
             history.tick = Tick::default();
+            history.running_now.clear();
         }
 
         for reading in readings {
@@ -265,6 +271,7 @@ impl Tracker {
                 continue;
             };
             let used = self.cpu.add(reading);
+            history.running_now.push((reading.pid, reading.started));
 
             let tick = &mut history.tick;
             tick.instances += 1;
@@ -307,6 +314,7 @@ impl Tracker {
                 name: Arc::clone(name),
                 lowercase: Arc::clone(&history.lowercase),
                 instances: tick.instances,
+                running_now: history.running_now.clone(),
                 running: Duration::from_secs_f64(history.all.seconds),
                 cpu: [
                     now.cpu_percent(cpus),
@@ -353,6 +361,8 @@ impl Default for Sort {
 #[derive(Default)]
 pub struct Table {
     pub search: String,
+    /// Why the last Terminate from this list failed.
+    pub terminate_error: Option<String>,
     pub sort: Sort,
     /// Hides rows with nothing running.
     pub running_only: bool,

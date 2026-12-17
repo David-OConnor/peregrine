@@ -12,7 +12,7 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 
-use super::system_status::{self, CPU, MEMORY, sort_button};
+use super::system_status::{self, CPU, MEMORY, sort_button, terminate_menu};
 use crate::{
     applications::{self, Meter, Snapshot},
     state::State,
@@ -43,8 +43,9 @@ pub struct Panel {
     sort: Sort,
     icons: HashMap<String, TextureHandle>,
     error: Option<String>,
-    /// Why the last row clicked didn't come forward.
-    activate_error: Option<String>,
+    /// Why the last row clicked didn't come forward, or the last Terminate
+    /// failed.
+    action_error: Option<String>,
     meter: Meter,
     pending: Option<mpsc::Receiver<Sample>>,
     next: Option<Instant>,
@@ -146,7 +147,7 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
     if let Some(notice) = panel.snapshot.notice {
         ui.weak(notice);
     }
-    if let Some(error) = &panel.activate_error {
+    if let Some(error) = &panel.action_error {
         ui.weak(error);
     }
     if panel.rows.is_empty() {
@@ -174,6 +175,7 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
     let (cpu_width, memory_width) = (column_width("CPU"), column_width("Memory"));
     let mut sort = panel.sort;
     let mut clicked = None;
+    let mut terminate = None;
 
     TableBuilder::new(ui)
         .id_salt("applications")
@@ -241,8 +243,14 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
                 );
                 row.col(|ui| figure(ui, memory, MEMORY.now_hint));
 
-                if row.response().clicked() {
+                let response = row.response();
+
+                if response.clicked() {
                     clicked = Some(id.clone());
+                }
+
+                if terminate_menu(&response, panel.snapshot.process_count(id)) {
+                    terminate = Some(id.clone());
                 }
             });
         });
@@ -253,7 +261,11 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
     }
 
     if let Some(id) = clicked {
-        panel.activate_error = applications::activate(&panel.snapshot, &id).err();
+        panel.action_error = applications::activate(&panel.snapshot, &id).err();
+    }
+
+    if let Some(id) = terminate {
+        panel.action_error = applications::terminate(&panel.snapshot, &id).err();
     }
 }
 

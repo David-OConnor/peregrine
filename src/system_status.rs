@@ -384,6 +384,40 @@ pub(crate) fn recording_seconds(last: Instant, now: Instant) -> Option<f64> {
     (!elapsed.is_zero() && elapsed <= SAMPLE_INTERVAL * 3).then_some(elapsed.as_secs_f64())
 }
 
+/// A process: its pid and [processes::Reading::started], which tells it from
+/// a later one given the same pid.
+pub type ProcessId = (u32, u64);
+
+/// Ends `processes`. Skips those since exited, so a reused pid is left alone.
+pub fn terminate(processes: &[ProcessId]) -> Result<(), String> {
+    let Some(readings) = ProcessReader::default().read() else {
+        return Err("Couldn't read the running processes.".into());
+    };
+
+    let mut failed = 0;
+    let mut first_error = None;
+
+    for reading in readings {
+        if !processes.contains(&(reading.pid, reading.started)) {
+            continue;
+        }
+
+        if let Err(e) = platform::terminate(reading.pid) {
+            failed += 1;
+            first_error.get_or_insert(e);
+        }
+    }
+
+    match first_error {
+        None => Ok(()),
+        Some(e) if processes.len() == 1 => Err(format!("Couldn't terminate it: {e}")),
+        Some(e) => Err(format!(
+            "Couldn't terminate {failed} of {} processes: {e}",
+            processes.len()
+        )),
+    }
+}
+
 fn simd_summary() -> String {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {

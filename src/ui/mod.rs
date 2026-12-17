@@ -20,6 +20,7 @@ pub mod dirs;
 mod file_browser;
 mod file_icons;
 pub mod file_tree;
+pub mod global_search;
 mod grid;
 pub mod line_edit;
 pub mod panes;
@@ -242,6 +243,8 @@ enum ListAction {
     MoveBookmark(usize, usize),
     /// Drop a path from Recent dirs (the dir itself is untouched).
     RemoveRecentDir(PathBuf),
+    /// Add a dir to the Search panel's dirs, or remove it.
+    ToggleSearch(PathBuf),
     FillInput(String),
     /// Run a command in a new tab at the active tab's cwd, as middle-clicking
     /// a Cmd history or Cmds this dir row does.
@@ -485,6 +488,10 @@ fn apply_action(state: &mut State, action: Option<ListAction>) {
         Some(ListAction::MoveBookmark(from, to)) => state.move_bookmark(from, to),
         Some(ListAction::RemoveRecentDir(p)) => {
             state.remove_from_dir_list(&p, DirList::RecentDirs);
+        }
+        Some(ListAction::ToggleSearch(p)) => {
+            let home = state.home.clone();
+            state.ui.search_panel.toggle_listed(&p, home.as_deref());
         }
         Some(ListAction::FillInput(s)) => {
             let i = state.ui.active_tab;
@@ -775,6 +782,10 @@ fn panel_toggles(state: &mut State, ui: &mut Ui) {
         let v = &mut state.ui.panel_vis;
         for pane in state.ui.pane_order {
             let r = ui.toggle_value(pane.visible_mut(v), pane.title());
+            if pane == panes::Pane::Search && r.changed() && v.search {
+                state.ui.search_panel.request_focus();
+            }
+
             match pane {
                 panes::Pane::Clipboard => {
                     r.on_hover_text("Toggle clipboard history (Ctrl+Shift+V)");
@@ -879,11 +890,6 @@ pub fn draw(state: &mut State, ui: &mut Ui) {
         terminal::folder_keys(state, ui.ctx());
         terminal::focus_input_key(state, ui.ctx());
         search::focus_deep_search_key(state, ui.ctx());
-    }
-    // Pressed in a file viewer window (see `viewer::FileViewers`).
-    if state.file_viewers.take_bookmark_key() {
-        let msg = state.toggle_bookmark_cwd();
-        state.push_out(msg, OutType::StdOut);
     }
 
     // Bring in output from shell commands running in the background, and

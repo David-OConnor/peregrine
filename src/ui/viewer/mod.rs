@@ -23,7 +23,6 @@ use crate::{
     ui::{
         DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE, line_edit, scale_panel_fonts, scratchpad,
         tab_keys::{self, TabAction},
-        terminal::{TOGGLE_BOOKMARK, take_shortcut},
         zoom,
     },
     viewer::{
@@ -271,12 +270,6 @@ impl Inner {
 
         if let Some(now) = Placement::of(&ctx) {
             self.placement = Some(now);
-        }
-
-        // The main window acts on it, in its next pass.
-        if take_shortcut(&ctx, TOGGLE_BOOKMARK) {
-            self.bookmark_key = true;
-            ctx.request_repaint_of(ViewportId::ROOT);
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -751,10 +744,15 @@ fn show_text(ui: &mut Ui, text: &Arc<str>, doc: &mut Doc) {
                     let mut layouter = |ui: &Ui, _: &dyn egui::TextBuffer, _| {
                         layout.galley(ui, text, language, wrap_width)
                     };
+
+                    // TextEdit handles copy before updating a drag selection.
+                    let box_id = text_id(*id);
+                    let copy = ui.memory(|m| m.has_focus(box_id)) && selection::take_copy(ui);
+
                     // An immutable TextBuffer keeps the current view read-only
                     // while retaining a selection outside the visible rows.
                     let output = TextEdit::multiline(&mut buffer)
-                        .id(text_id(*id))
+                        .id(box_id)
                         .font(TextStyle::Monospace)
                         .cursor_at_end(false)
                         .desired_width(f32::INFINITY)
@@ -764,6 +762,14 @@ fn show_text(ui: &mut Ui, text: &Arc<str>, doc: &mut Doc) {
                         .layouter(&mut layouter)
                         .show(ui);
                     selection::text(ui, &output.response, language.is_some());
+
+                    if copy
+                        && let Some(range) = output.state.cursor.char_range()
+                        && !range.is_empty()
+                    {
+                        ui.ctx().copy_text(range.slice_str(text).to_owned());
+                    }
+
                     let (galley, pos) = (output.galley, output.galley_pos);
                     search.paint_text(ui, &galley, pos, behind);
                     goto.scroll(ui, &galley, pos);

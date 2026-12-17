@@ -58,8 +58,9 @@ pub(crate) struct Open {
 
 /// Extensions (lowercase) of plain-text files. A `.lock` file that `syntax`
 /// recognizes by name is highlighted instead.
-const TEXT_EXTENSIONS: [&str; 9] = [
-    "txt", "log", "dat", "lock", "inp", "out", "xyz", "mol2", "sdf",
+const TEXT_EXTENSIONS: [&str; 14] = [
+    "txt", "log", "dat", "lock", "inp", "out", "xyz", "mol2", "sdf", "cif", "hess", "carthess",
+    "engrad", "lastmm",
 ];
 /// Names (lowercase) of plain-text files that have no extension, or none as
 /// far as `Path::extension` is concerned: a leading dot starts the name.
@@ -194,9 +195,6 @@ pub(crate) struct Inner {
     pub(crate) cache: Option<CommonMarkCache>,
     /// Source of unique tab ids.
     next_id: u64,
-    /// The bookmark shortcut was pressed in the viewer window, for the main
-    /// window's next pass to act on (see [FileViewers::take_bookmark_key]).
-    pub(crate) bookmark_key: bool,
     /// The viewer window was closed while tabs have unsaved edits.
     pub(crate) close_pending: bool,
     /// The main window was closed while tabs have unsaved edits.
@@ -764,12 +762,6 @@ impl FileViewers {
     /// changed are replaced.
     pub fn set_lsp_settings(&self, settings: LspSettings) {
         self.lock().servers.set_settings(settings);
-    }
-
-    /// Whether [TOGGLE_BOOKMARK](crate::ui::terminal::TOGGLE_BOOKMARK) was pressed in the viewer window since last
-    /// asked, so it works from there as from the main one.
-    pub fn take_bookmark_key(&self) -> bool {
-        std::mem::take(&mut self.lock().bookmark_key)
     }
 
     /// Where the window opens: where it was last moved or resized to.

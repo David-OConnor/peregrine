@@ -96,6 +96,7 @@ pub struct StateUi {
     pub scratchpad: ui::scratchpad::Scratchpad,
     pub system_status: crate::system_status::Monitor,
     pub applications: ui::applications::Panel,
+    pub search_panel: ui::global_search::Panel,
 
     /// Search text for each sidebar panel. Empty = "show everything". Updated
     /// in-place by the panel's TextEdit.
@@ -182,6 +183,8 @@ pub struct StateUi {
     /// which copies or cuts its selected rows unless egui copied text for it
     /// instead (see `ui::clipboard::capture`).
     pub files_copy_pending: Option<bool>,
+    /// Scroll the Files listing to its lead row next frame.
+    pub files_reveal: bool,
     /// How many columns the Files listing (or its icon grid) was last laid
     /// out in, for the arrow keys to move across.
     pub files_columns: usize,
@@ -311,6 +314,7 @@ impl Default for StateUi {
             scratchpad: Default::default(),
             system_status: Default::default(),
             applications: Default::default(),
+            search_panel: Default::default(),
             bookmarks_search: String::new(),
             recent_dirs_search: String::new(),
             history_search: String::new(),
@@ -341,6 +345,7 @@ impl Default for StateUi {
             paste_conflict: None,
             files_active: false,
             files_copy_pending: None,
+            files_reveal: false,
             files_columns: 1,
             files_drag_out: None,
             files_details_split: ui::DEFAULT_DETAILS_SPLIT,
@@ -881,10 +886,8 @@ impl State {
                     .iter()
                     .filter(|hit| {
                         needle.is_empty()
-                            || hit
-                                .path
-                                .strip_prefix(&search.root)
-                                .unwrap_or(&hit.path)
+                            || search
+                                .rel(&hit.path)
                                 .to_string_lossy()
                                 .to_lowercase()
                                 .contains(&needle)
@@ -1090,7 +1093,7 @@ impl State {
         let query = &self.ui.deep_search;
         self.deep_search = (!query.is_empty()).then(|| {
             DeepSearch::start(
-                self.cwd().to_path_buf(),
+                vec![self.cwd().to_path_buf()],
                 query,
                 self.ui.deep_search_opts,
                 ctx.clone(),
@@ -1199,7 +1202,11 @@ impl State {
     /// with `cut`, moved) wherever they're pasted: here, or in the OS file
     /// manager. Their dir moves to the top of Recent dirs.
     pub fn copy_selected(&mut self, cut: bool) {
-        let paths = self.selected_paths();
+        self.copy_paths(self.selected_paths(), cut);
+    }
+
+    /// [Self::copy_selected] for `paths`.
+    pub fn copy_paths(&mut self, paths: Vec<PathBuf>, cut: bool) {
         let Some(first) = paths.first() else {
             return;
         };
@@ -2420,6 +2427,22 @@ impl State {
         if let Err(e) = self.try_change_dir(target) {
             self.push_out(format!("cd: {e}"), OutType::StdErr);
         }
+    }
+
+    /// Go to the dir holding `path` and select it in the Files listing,
+    /// showing that pane, and ending its Deep search.
+    pub fn show_in_files(&mut self, path: &Path) {
+        let Some(dir) = path.parent() else {
+            return;
+        };
+
+        self.change_dir(dir.to_path_buf());
+        self.ui.deep_search.clear();
+        self.ui.deep_search_edited = None;
+        self.deep_search = None;
+        self.ui.panel_vis.file_browser = true;
+        self.select_file(path);
+        self.ui.files_reveal = true;
     }
 
     /// [Self::change_dir], returning why `target` couldn't be entered

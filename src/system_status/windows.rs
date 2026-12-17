@@ -1,4 +1,5 @@
 use std::{
+    io,
     mem::{size_of, size_of_val},
     path::PathBuf,
     ptr::{null, null_mut},
@@ -30,7 +31,8 @@ use windows_sys::{
             },
             Threading::{
                 ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetActiveProcessorGroupCount,
-                GetCurrentThread, GetSystemTimes, GetThreadGroupAffinity, SetThreadGroupAffinity,
+                GetCurrentThread, GetSystemTimes, GetThreadGroupAffinity, OpenProcess,
+                PROCESS_TERMINATE, SetThreadGroupAffinity, TerminateProcess,
             },
             WindowsProgramming::{
                 DRIVE_FIXED, DRIVE_REMOVABLE, SYSTEM_PROCESS_INFORMATION,
@@ -46,6 +48,23 @@ use super::{CoreTimes, CpuTimes, Disk, Gpu, Hardware, Memory, Volume, processes:
 const DISK_INTERFACE: GUID = GUID::from_u128(0x53f56307_b6bf_11d0_94f2_00a0c91efb8b);
 
 pub const PROCESS_MEMORY: &str = "Private working set: the RAM only this process is holding";
+
+/// Ends process `pid` at once, as Task Manager's End task does.
+pub fn terminate(pid: u32) -> io::Result<()> {
+    // SAFETY: no pointers; a null handle means failure.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: `handle` is open, with terminate access, and closed once.
+    let ended = unsafe { TerminateProcess(handle, 1) } != 0;
+    let error = io::Error::last_os_error();
+    unsafe { CloseHandle(handle) };
+
+    if ended { Ok(()) } else { Err(error) }
+}
 
 /// Spare room when the process list outgrows [ProcessReader]'s buffer, as it
 /// may have grown again by the next call.

@@ -11,6 +11,10 @@ impl ProcessReader {
     }
 }
 
+pub fn terminate(_pid: u32) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 pub fn hardware() -> Hardware {
     Hardware {
         cpu: std::env::consts::ARCH.into(),

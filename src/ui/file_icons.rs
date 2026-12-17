@@ -1,9 +1,9 @@
 //! Icons for the Files listing's rows: a small picture to the left of a
 //! file's name, where a folder has its 📁, and the color the name is drawn
 //! in. The icon grid draws the same, larger, with a folder and a blank page
-//! of its own. Only common text, code, config and image files are recognized, by
-//! extension or, for a few, by whole name; any other file gets an empty
-//! space the icon's size, so the names still line up.
+//! of its own. Only common text, code, config, image and chemistry files are
+//! recognized, by extension or, for a few, by whole name; any other file gets
+//! an empty space the icon's size, so the names still line up.
 //!
 //! The icons are painted rather than emoji, so each can carry a letter and a
 //! color of its own:
@@ -12,11 +12,16 @@
 //!   (or a symbol, as `$` for shell scripts) on it.
 //! - Config (`.toml`, `.json`): a page with sliders on it.
 //! - Images (`.png`, `.jpg`): a framed picture of hills under a sun.
+//! - Chemistry (`.mol2`, `.xtc`, ORCA's `.gbw`): a hexagon, as a benzene
+//!   ring, with the format's initial. Teal for structures, slate blue for
+//!   quantum chemistry, coral for trajectories. Atoms on its corners in the
+//!   grid.
 //!
 //! Each language or format has its own color, from its logo or GitHub's
 //! language colors, lightened or darkened only as far as it takes to stand
 //! out from the panel. Every text, code and config file's name is one light
-//! blue, and every image's the magenta `ls` gives images.
+//! blue, every image's the magenta `ls` gives images, and every chemistry
+//! file's amber.
 
 use std::{ffi::OsStr, path::Path};
 
@@ -37,6 +42,8 @@ enum Icon {
     Config,
     /// A framed picture.
     Image,
+    /// A hexagon filled with the type's color, with this character on it.
+    Chem(char),
     /// A plain page, for a file of no known type (grid only).
     Blank,
 }
@@ -99,7 +106,28 @@ const BY_EXTENSION: &[(&[&str], Icon, u32)] = &[
         Icon::Image,
         0,
     ),
+    (&["mol2", "mol"], Icon::Chem('M'), STRUCTURE),
+    (&["sdf"], Icon::Chem('S'), STRUCTURE),
+    (&["cif", "mmcif"], Icon::Chem('C'), STRUCTURE),
+    (&["xyz"], Icon::Chem('X'), STRUCTURE),
+    (&["pdb"], Icon::Chem('P'), STRUCTURE),
+    (&["gro"], Icon::Chem('G'), STRUCTURE),
+    (&["inp"], Icon::Chem('I'), QUANTUM),
+    (&["out"], Icon::Chem('O'), QUANTUM),
+    (&["gbw"], Icon::Chem('G'), QUANTUM),
+    (&["hess", "carthess"], Icon::Chem('H'), QUANTUM),
+    (&["engrad"], Icon::Chem('E'), QUANTUM),
+    (&["lastmm"], Icon::Chem('L'), QUANTUM),
+    (&["dcd"], Icon::Chem('D'), TRAJECTORY),
+    (&["xtc"], Icon::Chem('X'), TRAJECTORY),
+    (&["trr"], Icon::Chem('T'), TRAJECTORY),
 ];
+
+/// Chemistry icon colors, by kind: molecular structures, quantum chemistry
+/// (ORCA) inputs and outputs, and MD trajectories.
+const STRUCTURE: u32 = 0x20B2AA;
+const QUANTUM: u32 = 0x6A5ACD;
+const TRAJECTORY: u32 = 0xF07860;
 
 /// The same, for files known by their whole name (lowercase), which mostly
 /// have no extension, or only a leading dot.
@@ -118,12 +146,15 @@ const BY_NAME: &[(&[&str], Icon, u32)] = &[
     (&[".env"], Icon::Config, 0xECD53F),
 ];
 
-/// Name colors: a light blue for text, code and config files, and for
-/// images the magenta `ls` gives them, each per panel theme.
+/// Name colors: a light blue for text, code and config files, for images
+/// the magenta `ls` gives them, and amber for chemistry files, each per panel
+/// theme.
 const TEXT_NAME_DARK: Color32 = Color32::from_rgb(0x8C, 0xC8, 0xFF);
 const TEXT_NAME_LIGHT: Color32 = Color32::from_rgb(0x1A, 0x62, 0xB4);
 const IMAGE_NAME_DARK: Color32 = Color32::from_rgb(0xE0, 0x7C, 0xE0);
 const IMAGE_NAME_LIGHT: Color32 = Color32::from_rgb(0xA0, 0x27, 0x9A);
+const CHEM_NAME_DARK: Color32 = Color32::from_rgb(0xF2, 0xB3, 0x5E);
+const CHEM_NAME_LIGHT: Color32 = Color32::from_rgb(0xA4, 0x5A, 0x00);
 
 /// A blank page's outline, before [legible].
 const BLANK: Color32 = Color32::from_gray(0x90);
@@ -154,6 +185,8 @@ impl FileType {
         match (self.icon, dark) {
             (Icon::Image, true) => IMAGE_NAME_DARK,
             (Icon::Image, false) => IMAGE_NAME_LIGHT,
+            (Icon::Chem(_), true) => CHEM_NAME_DARK,
+            (Icon::Chem(_), false) => CHEM_NAME_LIGHT,
             (_, true) => TEXT_NAME_DARK,
             (_, false) => TEXT_NAME_LIGHT,
         }
@@ -292,23 +325,41 @@ fn paint_icon(ui: &Ui, slot: Rect, t: FileType, size: f32, filled: bool, cut: bo
                 pos2(p.right() - fold, p.top() + fold),
                 pos2(p.right(), p.top() + fold),
             ];
-            let shade = t.color.lerp_to_gamma(Color32::BLACK, 0.3);
-            shapes.push(Shape::convex_polygon(corner, shade, stroke));
+            shapes.push(Shape::convex_polygon(corner, shade(t.color), stroke));
 
-            // Black or white, whichever reads better on the color.
-            let ink = if contrast(t.color, Color32::BLACK) > contrast(t.color, Color32::WHITE) {
-                Color32::from_gray(16)
-            } else {
-                Color32::WHITE
-            };
-            let font = FontId::new(0.72 * size, ui::bold_family());
-            let galley = painter.layout_no_wrap(ch.to_string(), font, ink);
-            // The glyph itself (not its line's box, which has room for
-            // accents and descenders) a little below center, clear of the
-            // fold.
+            // A little below center, clear of the fold.
             let center = p.center() + vec2(0.0, 0.2 * fold);
-            let pos = center - galley.mesh_bounds.center().to_vec2();
-            shapes.push(Shape::galley(pos, galley, ink));
+            shapes.push(glyph(painter, ch, 0.72 * size, center, t.color));
+        }
+        Icon::Chem(ch) => {
+            // Pointy-topped, as benzene is drawn, and as wide as fits.
+            let atom = if filled { 0.075 * size } else { 0.0 };
+            let radius = (0.48 * size - atom).min(slot.width() / 3f32.sqrt());
+            let hex = snap(
+                painter,
+                Rect::from_center_size(slot.center(), vec2(3f32.sqrt() * radius, 2.0 * radius)),
+                width,
+            );
+            let at =
+                |x: f32, y: f32| pos2(hex.left() + x * hex.width(), hex.top() + y * hex.height());
+            let corners = [
+                at(0.5, 0.0),
+                at(1.0, 0.25),
+                at(1.0, 0.75),
+                at(0.5, 1.0),
+                at(0.0, 0.75),
+                at(0.0, 0.25),
+            ];
+            shapes.push(Shape::convex_polygon(corners.to_vec(), t.color, stroke));
+
+            if filled {
+                for c in corners {
+                    shapes.push(Shape::circle_filled(c, atom, shade(t.color)));
+                    shapes.push(Shape::circle_stroke(c, atom, stroke));
+                }
+            }
+
+            shapes.push(glyph(painter, ch, 1.3 * radius, hex.center(), t.color));
         }
         Icon::Config => {
             let p = page(painter, slot, size, width);
@@ -395,6 +446,29 @@ fn outlined_page(shapes: &mut Vec<Shape>, page: Rect, stroke: Stroke, fill: Colo
         pos2(page.right(), page.top() + fold),
     ];
     shapes.push(Shape::line(crease, stroke));
+}
+
+/// `color` a shade darker, for a folded corner or an atom.
+fn shade(color: Color32) -> Color32 {
+    color.lerp_to_gamma(Color32::BLACK, 0.3)
+}
+
+/// `ch` in bold at font `size`, centered on `center`, in black or white,
+/// whichever reads better on `fill`.
+fn glyph(painter: &Painter, ch: char, size: f32, center: Pos2, fill: Color32) -> Shape {
+    let ink = if contrast(fill, Color32::BLACK) > contrast(fill, Color32::WHITE) {
+        Color32::from_gray(16)
+    } else {
+        Color32::WHITE
+    };
+    let font = FontId::new(size, ui::bold_family());
+    let galley = painter.layout_no_wrap(ch.to_string(), font, ink);
+
+    // Centers the glyph itself, not its line's box, which has room for
+    // accents and descenders.
+    let pos = center - galley.mesh_bounds.center().to_vec2();
+
+    Shape::galley(pos, galley, ink)
 }
 
 /// `rect` with its edges placed so lines `width` thick along them stay

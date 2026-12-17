@@ -9,7 +9,7 @@ use std::{
 
 use egui::{
     Align, Button, CollapsingHeader, Context, Label, Layout, ProgressBar, Response, RichText,
-    ScrollArea, TextFormat, TextStyle, Ui, text::LayoutJob,
+    ScrollArea, Sense, TextFormat, TextStyle, Ui, text::LayoutJob,
 };
 use egui_extras::{Column, TableBuilder};
 
@@ -17,7 +17,7 @@ use super::{chars_width, panel_header, path_job, search};
 use crate::{
     state::State,
     system_status::{
-        Averages, PROCESS_MEMORY, Snapshot,
+        self as status, Averages, PROCESS_MEMORY, ProcessId, Snapshot,
         processes::{Figures, Period, Processes, Row, Sort, Table},
         space::{self, RootTargets, RustTargets, Scan, SteamLibrary},
     },
@@ -326,10 +326,16 @@ fn process_list(ui: &mut Ui, table: &mut Table, snapshot: &Snapshot, measure: &M
                     .clicked();
             });
 
-            process_rows(ui, table, processes, snapshot.sampled_at, measure);
+            if let Some(ended) = process_rows(ui, table, processes, snapshot.sampled_at, measure) {
+                table.terminate_error = status::terminate(&ended).err();
+            }
 
             if table.shown.is_empty() {
                 ui.label(RichText::new("No matches.").italics().weak());
+            }
+
+            if let Some(error) = &table.terminate_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
 
             ui.weak(format!(
@@ -341,14 +347,15 @@ fn process_list(ui: &mut Ui, table: &mut Table, snapshot: &Snapshot, measure: &M
     clear
 }
 
-/// The table of a [process_list]. Its columns' headings sort it.
+/// The table of a [process_list]. Its columns' headings sort it. Returns the
+/// processes of a row whose Terminate was clicked.
 fn process_rows(
     ui: &mut Ui,
     table: &mut Table,
     processes: &Processes,
     sampled_at: Instant,
     measure: &Measure,
-) {
+) -> Option<Vec<ProcessId>> {
     let row_height = heading_height(ui);
     let figures_width = chars_width(ui, TextStyle::Body, 6.5);
     let heading = |period| match period {
@@ -358,9 +365,12 @@ fn process_rows(
         Period::Minute => ("1m", "Average over the last minute it ran"),
     };
 
+    let mut terminate = None;
+
     TableBuilder::new(ui)
         .id_salt(measure.id)
         .striped(true)
+        .sense(Sense::click())
         .cell_layout(Layout::right_to_left(Align::Center))
         .column(Column::remainder().at_least(60.).clip(true))
         .columns(Column::exact(figures_width), Period::ALL.len())
@@ -420,8 +430,35 @@ fn process_rows(
                         ui.label(text(&value));
                     });
                 }
+
+                if terminate_menu(&row.response(), process.running_now.len()) {
+                    terminate = Some(process.running_now.clone());
+                }
             });
         });
+
+    terminate
+}
+
+/// A right-click menu with Terminate, for a row of `count` processes. True
+/// when it's clicked.
+pub(super) fn terminate_menu(response: &Response, count: usize) -> bool {
+    let mut clicked = false;
+
+    response.context_menu(|ui| {
+        let hint = match count {
+            1 => "End its process".to_owned(),
+            count => format!("End its {count} processes"),
+        };
+
+        clicked = ui
+            .add_enabled(count > 0, Button::new("Terminate"))
+            .on_hover_text(hint)
+            .on_disabled_hover_text("Nothing running")
+            .clicked();
+    });
+
+    clicked
 }
 
 /// A table heading's row height: tall enough for its [sort_button], at any GUI

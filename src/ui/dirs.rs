@@ -583,6 +583,7 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
         names: state.bookmark_names,
         parent_color: false,
     };
+    let listed = state.ui.search_panel.listed(home.as_deref());
     let mut action: Option<ListAction> = None;
 
     ScrollArea::vertical()
@@ -644,6 +645,11 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
                     if let Some(a) = dir_click(&resp, bm, DirList::Bookmarks) {
                         action = Some(a);
                     }
+                    resp.context_menu(|ui| {
+                        if ui.button(listed.toggle_label(bm)).clicked() {
+                            action = Some(ListAction::ToggleSearch(bm.clone()));
+                        }
+                    });
 
                     if ui.small_button("x").clicked() {
                         action = Some(ListAction::RemoveBookmark(i));

@@ -29,6 +29,8 @@ pub fn save(state: &State, storage: &mut dyn Storage) {
         "deep_search_names",
         &ui.deep_search_opts.file_names,
     );
+    set_value(storage, "search_dirs", &ui.search_panel.dirs);
+    set_value(storage, "search_names", &ui.search_panel.opts.file_names);
     set_value(storage, "scratchpad_tab", &ui.scratchpad.tab);
     set_value(storage, "path_window", &ui.path_window.placement);
     set_value(storage, "viewer_window", &state.file_viewers.placement());
@@ -70,6 +72,12 @@ pub fn load(state: &mut State, storage: &dyn Storage) {
         storage,
         "deep_search_names",
         &mut ui.deep_search_opts.file_names,
+    );
+    load_into(storage, "search_dirs", &mut ui.search_panel.dirs);
+    load_into(
+        storage,
+        "search_names",
+        &mut ui.search_panel.opts.file_names,
     );
     load_into(storage, "scratchpad_tab", &mut ui.scratchpad.tab);
     load_into(storage, "path_window", &mut ui.path_window.placement);

@@ -24,7 +24,9 @@ use crate::{
     ui::{
         ListAction,
         dirs::{BOOKMARKED_TEXT, bookmarked_fill},
-        file_icons, file_tree, path_bar, search, terminal,
+        file_icons, file_tree,
+        global_search::Listed,
+        path_bar, search, terminal,
     },
     viewer,
     wsl::{self, Here},
@@ -691,24 +693,28 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
     if let Some(search) = &state.deep_search {
         let home = state.home.as_deref();
         let tab_distro = state.here().map(|h| h.distro);
+        let listed = state.ui.search_panel.listed(home);
         let action = search::deep_search_results(
             search,
             &state.ui.files_search,
             &state.selection.paths,
+            &listed,
             &state.dir_bookmarks,
             home,
             tab_distro.as_deref(),
+            false,
             ui,
         );
         apply_row_action(state, ui, action);
     } else {
         // A new entry is scrolled into view, as the arrow keys' are, and so
-        // is a file whose path was typed.
+        // is a file whose path was typed, or that Search showed here.
+        let revealed = std::mem::take(&mut state.ui.files_reveal);
         file_list(
             state,
             ui,
             search_changed,
-            arrow_moved || created || path_selected,
+            arrow_moved || created || path_selected || revealed,
         );
     }
 
@@ -989,6 +995,7 @@ fn grid_arrow_target(key: Key, from: Option<usize>, len: usize, columns: usize) 
 /// `arrow_moved` say the selection just moved, to be scrolled into view.
 fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: bool) {
     let home = state.home.clone();
+    let listed = state.ui.search_panel.listed(home.as_deref());
 
     let selected = &state.selection.paths;
     let cut = state.ui.clipboard.sys.cut_paths();
@@ -1028,6 +1035,8 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
             is_folder: f.is_folder,
             tab_distro: tab_distro.as_deref(),
             renamable: true,
+            global: false,
+            listed: &listed,
         };
         if let Some(a) = row_action(ui, resp, row_file) {
             action = Some(a);
@@ -1042,7 +1051,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // Under the rows, so it only gets clicks between and below them.
-            background = background_action(ui);
+            background = background_action(ui, true);
             drag_autoscroll(ui);
 
             if state.ui.browser_files_filter.is_empty() && !state.ui.files_search.is_empty() {
@@ -1419,6 +1428,11 @@ pub(super) struct RowFile<'a> {
     pub tab_distro: Option<&'a str>,
     /// Can be renamed in place: a listing row, not a Deep search hit.
     pub renamable: bool,
+    /// A Search panel hit: its menu lacks the Files panel's cwd and
+    /// selection items, and offers Open folder.
+    pub global: bool,
+    /// The Search panel's dirs, for a folder's Add to search.
+    pub listed: &'a Listed,
 }
 
 /// What `resp`, the Files row for `row`, was clicked, dragged or dropped on
@@ -1472,14 +1486,14 @@ pub(super) fn row_action(ui: &Ui, resp: &Response, row: RowFile) -> Option<RowAc
 /// Register the visible part of a Files list's `ui` (a [ScrollArea]'s
 /// contents) for clicks before its rows, so it gets those that miss them:
 /// a plain one selects nothing, as in a file manager, and so does a
-/// right-click, which opens its menu.
-pub(super) fn background_action(ui: &Ui) -> Option<RowAction> {
+/// right-click, which opens its menu if `menu`.
+pub(super) fn background_action(ui: &Ui, menu: bool) -> Option<RowAction> {
     let resp = ui.interact(
         view_rect(ui),
         ui.id().with("files_background"),
         Sense::click(),
     );
-    if let Some(item) = context_menu(ui, &resp, None) {
+    if menu && let Some(item) = context_menu(ui, &resp, None) {
         return Some(RowAction::Menu(item));
     }
 
@@ -1513,6 +1527,10 @@ pub(super) enum MenuItem {
     /// Paste the clipboard's files into this folder, or with `None`, the
     /// tab's cwd.
     Paste(Option<PathBuf>),
+    /// Go to the folder holding this Search panel hit, selecting it.
+    OpenFolder(PathBuf),
+    /// Add the folder to the Search panel's dirs, or remove it.
+    ToggleSearch(PathBuf),
 }
 
 /// Adds a right-click menu item, and returns its response.
@@ -1765,6 +1783,16 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
             ui.separator();
         }
 
+        if let Some(r) = row.filter(|r| r.global) {
+            item(
+                ui,
+                Button::new("📁 Open folder"),
+                MenuItem::OpenFolder(r.path.to_path_buf()),
+            )
+            .on_hover_text("Show it in Files");
+            ui.separator();
+        }
+
         if row.is_some() {
             item(
                 ui,
@@ -1795,6 +1823,18 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
                 MenuItem::Rename(r.path.to_path_buf()),
             );
         }
+        if let Some(r) = row.filter(|r| r.is_folder) {
+            item(
+                ui,
+                Button::new(r.listed.toggle_label(r.path)),
+                MenuItem::ToggleSearch(r.path.to_path_buf()),
+            )
+            .on_hover_text("The Search panel's folders");
+        }
+        // The rest act on the cwd or the Files selection.
+        if row.is_some_and(|r| r.global) {
+            return;
+        }
         ui.separator();
 
         item(
@@ -1815,7 +1855,7 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
 /// Open `item`'s file as [MenuItem::View], [MenuItem::Edit] or
 /// [MenuItem::Open] says. Its dir moves to the top of Recent dirs, as for a
 /// double-click.
-fn open_from_menu(state: &mut State, item: MenuItem) {
+pub(super) fn open_from_menu(state: &mut State, item: MenuItem) {
     let (MenuItem::View(path) | MenuItem::Edit(path) | MenuItem::Open(path)) = &item else {
         return;
     };
@@ -1875,15 +1915,17 @@ pub(super) fn apply_row_action(state: &mut State, ui: &Ui, action: Option<RowAct
                 }
                 MenuItem::RunWsl(p, distro) => state.run_linux_program(&p, &distro),
                 MenuItem::RunScript(p, distro) => state.run_script(&p, distro.as_deref()),
+                MenuItem::OpenFolder(p) => state.show_in_files(&p),
+                MenuItem::ToggleSearch(p) => {
+                    let home = state.home.clone();
+                    state.ui.search_panel.toggle_listed(&p, home.as_deref());
+                }
                 item => open_from_menu(state, item),
             }
             ui.ctx().request_repaint();
         }
         RowAction::Drag(p) => {
-            let (path, extend_selection) = take_drag_press(ui).map_or_else(
-                || (p, ui.input(|i| i.modifiers.command)),
-                |press| (press.path, press.extend_selection),
-            );
+            let (path, extend_selection) = drag_start(ui, p);
             if let Some(files) = files_to_drag(state, &path, extend_selection) {
                 DragAndDrop::set_payload(ui.ctx(), files);
             }
@@ -1894,6 +1936,22 @@ pub(super) fn apply_row_action(state: &mut State, ui: &Ui, action: Option<RowAct
 
 /// The drag-and-drop payload while Files rows are dragged: their paths.
 struct FileDrag(Vec<PathBuf>);
+
+/// Start dragging `paths` as Files rows.
+pub(super) fn set_drag_payload(ui: &Ui, paths: Vec<PathBuf>) {
+    if !paths.is_empty() {
+        DragAndDrop::set_payload(ui.ctx(), FileDrag(paths));
+    }
+}
+
+/// For a [RowAction::Drag] of `path`: the row the drag began on, and
+/// whether it extends the selection (Ctrl held).
+pub(super) fn drag_start(ui: &Ui, path: PathBuf) -> (PathBuf, bool) {
+    take_drag_press(ui).map_or_else(
+        || (path, ui.input(|i| i.modifiers.command)),
+        |press| (press.path, press.extend_selection),
+    )
+}
 
 /// The file under the primary press, in case egui receives the first
 /// movement and the release in the same pass and never starts a drag.

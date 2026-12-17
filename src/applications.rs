@@ -10,7 +10,7 @@ use std::{
 use egui::ColorImage;
 
 use crate::system_status::{
-    self, ProcessReader,
+    self, ProcessId, ProcessReader,
     processes::{CpuSince, Reading},
 };
 
@@ -54,7 +54,16 @@ pub struct Snapshot {
     /// By the same keys: what [activate] brings forward. Frontmost first, where
     /// known.
     targets: HashMap<String, Vec<Target>>,
+    /// By the same keys: the processes its usage counts.
+    processes: HashMap<String, Vec<ProcessId>>,
     pub notice: Option<&'static str>,
+}
+
+impl Snapshot {
+    /// How many processes [terminate] ends for app `id`.
+    pub fn process_count(&self, id: &str) -> usize {
+        self.processes.get(id).map_or(0, Vec::len)
+    }
 }
 
 /// Reads processes, for the CPU time they use between samples.
@@ -76,12 +85,13 @@ pub fn sample(previous: &Snapshot, meter: &mut Meter) -> Result<Snapshot, String
             shell: None,
         };
         let notice = platform::collect(&mut apps)?;
-        let usage = meter.measure(&apps.owners, apps.shell);
+        let (usage, processes) = meter.measure(&apps.owners, apps.shell);
 
         Ok(Snapshot {
             apps: apps.current,
             usage,
             targets: apps.targets,
+            processes,
             notice,
         })
     }
@@ -107,6 +117,15 @@ pub fn activate(snapshot: &Snapshot, id: &str) -> Result<(), String> {
         let _ = targets;
         Err("Applications can't be activated on this platform.".into())
     }
+}
+
+/// Ends app `id`'s processes, and those they started.
+pub fn terminate(snapshot: &Snapshot, id: &str) -> Result<(), String> {
+    let Some(processes) = snapshot.processes.get(id).filter(|p| !p.is_empty()) else {
+        return Err("The application has closed.".into());
+    };
+
+    system_status::terminate(processes)
 }
 
 /// How to find an app's processes.
@@ -164,14 +183,14 @@ impl RunningApps<'_> {
 impl Meter {
     /// Each app's use: its `owners`', and that of the processes they started.
     /// A process counts for the nearest app it descends from, so an app
-    /// started by another counts as itself.
+    /// started by another counts as itself. With each app's processes counted.
     fn measure(
         &mut self,
         owners: &HashMap<String, Vec<Owner>>,
         shell: Option<u32>,
-    ) -> HashMap<String, Usage> {
+    ) -> (HashMap<String, Usage>, HashMap<String, Vec<ProcessId>>) {
         let Some(readings) = self.reader.read() else {
-            return HashMap::new();
+            return Default::default();
         };
 
         let now = Instant::now();
@@ -207,6 +226,7 @@ impl Meter {
         let by_pid: HashMap<u32, &Reading> = readings.iter().map(|r| (r.pid, r)).collect();
         // Each root's CPU nanoseconds and bytes, with those of what it started.
         let mut totals: HashMap<u32, (u64, u64)> = HashMap::new();
+        let mut counted: HashMap<u32, Vec<ProcessId>> = HashMap::new();
 
         for reading in &readings {
             let used = self.cpu.add(reading);
@@ -222,13 +242,31 @@ impl Meter {
             let total = totals.entry(root).or_default();
             total.0 = total.0.saturating_add(used);
             total.1 = total.1.saturating_add(reading.memory);
+            counted
+                .entry(root)
+                .or_default()
+                .push((reading.pid, reading.started));
         }
 
         self.cpu.finish();
 
         let cpus = thread::available_parallelism().map_or(1, |cpus| cpus.get());
 
-        roots
+        let processes = roots
+            .iter()
+            .map(|(&id, pids)| {
+                let processes = pids
+                    .iter()
+                    .filter_map(|pid| counted.get(pid))
+                    .flatten()
+                    .copied()
+                    .collect();
+
+                (id.clone(), processes)
+            })
+            .collect();
+
+        let usage = roots
             .into_iter()
             .filter_map(|(id, pids)| {
                 let (cpu_ns, memory) = pids
@@ -241,7 +279,9 @@ impl Meter {
 
                 Some((id.clone(), Usage { cpu, memory }))
             })
-            .collect()
+            .collect();
+
+        (usage, processes)
     }
 }
 

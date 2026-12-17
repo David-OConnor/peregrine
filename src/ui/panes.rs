@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BROWSER_COL_WIDTH, CWD_HIST_COL_WIDTH, REMOTE_COL_WIDTH, RIGHT_COL_WIDTH, applications,
-    central_reserve, clipboard, cmd_history, dirs, file_browser, remote, scale_panel_fonts,
-    scratchpad, system_status, tabs, terminal,
+    central_reserve, clipboard, cmd_history, dirs, file_browser, global_search, remote,
+    scale_panel_fonts, scratchpad, system_status, tabs, terminal,
 };
 use crate::state::State;
 
@@ -42,6 +42,7 @@ pub struct PanelVis {
     pub scratchpad: bool,
     pub system_status: bool,
     pub applications: bool,
+    pub search: bool,
     pub terminal: bool,
 }
 
@@ -59,6 +60,7 @@ impl Default for PanelVis {
             scratchpad: false,
             system_status: false,
             applications: false,
+            search: false,
             terminal: true,
         }
     }
@@ -78,9 +80,10 @@ pub enum Pane {
     Scratchpad,
     SystemStatus,
     Applications,
+    Search,
 }
 
-pub const PANE_COUNT: usize = 11;
+pub const PANE_COUNT: usize = 12;
 
 impl Pane {
     /// Every pane, left to right as they are until dragged elsewhere.
@@ -96,6 +99,7 @@ impl Pane {
         Self::Scratchpad,
         Self::SystemStatus,
         Self::Applications,
+        Self::Search,
     ];
 
     /// The name its place in the saved order is stored under (see
@@ -113,6 +117,7 @@ impl Pane {
             Self::Scratchpad => "scratchpad",
             Self::SystemStatus => "system_status",
             Self::Applications => "applications",
+            Self::Search => "search",
         }
     }
 
@@ -130,6 +135,7 @@ impl Pane {
             Self::Scratchpad => "Scratchpad",
             Self::SystemStatus => "System",
             Self::Applications => "Applications",
+            Self::Search => "Search",
         }
     }
 
@@ -147,6 +153,7 @@ impl Pane {
             Self::Scratchpad => &mut vis.scratchpad,
             Self::SystemStatus => &mut vis.system_status,
             Self::Applications => &mut vis.applications,
+            Self::Search => &mut vis.search,
         }
     }
 
@@ -167,6 +174,7 @@ impl Pane {
             Self::Scratchpad => scratchpad::COL_WIDTH,
             Self::SystemStatus => system_status::COL_WIDTH,
             Self::Applications => applications::COL_WIDTH,
+            Self::Search => global_search::COL_WIDTH,
             // Never a side panel.
             Self::Terminal => super::MIN_CENTRAL_WIDTH,
         }
@@ -186,6 +194,7 @@ impl Pane {
             Self::Scratchpad => "scratchpad_panel",
             Self::SystemStatus => "system_status_panel",
             Self::Applications => "applications_panel",
+            Self::Search => "search_panel",
         }
     }
 }
@@ -357,6 +366,7 @@ fn contents(state: &mut State, ui: &mut Ui, pane: Pane) {
         Pane::Scratchpad => scratchpad::draw(state, ui),
         Pane::SystemStatus => system_status::draw(state, ui),
         Pane::Applications => applications::draw(state, ui),
+        Pane::Search => global_search::draw(state, ui),
         // Only ever in the middle, where [terminal_pane] draws it.
         Pane::Terminal => {}
     }

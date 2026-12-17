@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::CString,
     fs::{self, File},
-    io::Read,
+    io::{self, Read},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::LazyLock,
@@ -11,6 +11,19 @@ use std::{
 use super::{CoreTimes, CpuTimes, Disk, Gpu, Hardware, Memory, Volume, processes::Reading};
 
 pub const PROCESS_MEMORY: &str = "Resident memory, not counting pages shared with other processes";
+
+/// Asks process `pid` to end (SIGTERM), as `kill` does.
+pub fn terminate(pid: u32) -> io::Result<()> {
+    let pid =
+        libc::pid_t::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+
+    // SAFETY: no pointers.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
 
 /// The task flag marking a kernel thread.
 const PF_KTHREAD: u64 = 0x0020_0000;

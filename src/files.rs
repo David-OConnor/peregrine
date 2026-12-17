@@ -1089,7 +1089,7 @@ fn app_data(home: Option<&Path>) -> Shortcut {
 /// Where installed programs live: `Program Files` on Windows (from
 /// `%ProgramFiles%`, so it's the native one on a 64-bit OS), `/Applications`
 /// on macOS, and `/usr` elsewhere.
-fn programs() -> Shortcut {
+pub fn programs() -> Shortcut {
     let (hover, dir) = if cfg!(windows) {
         let dir = env::var_os("ProgramFiles")
             .map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from);

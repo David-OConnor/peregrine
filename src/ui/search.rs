@@ -23,7 +23,10 @@ use crate::{
     path_color, render_with_tilde,
     state::State,
     ui,
-    ui::{dirs, dirs::BOOKMARKED_TEXT, file_browser, file_browser::RowAction, line_edit, terminal},
+    ui::{
+        dirs, dirs::BOOKMARKED_TEXT, file_browser, file_browser::RowAction, global_search::Listed,
+        line_edit, terminal,
+    },
 };
 
 /// Moves the keyboard to the Deep search box from anywhere in the window,
@@ -59,15 +62,19 @@ const DEEP_SEARCH_DELAY: f64 = 0.3;
 /// into the folder, and middle-clicking a folder opens it in a new tab;
 /// rows drag onto folders: all as in the listing (see
 /// [file_browser::row_action]). The rows in `selected` are highlighted.
-/// `tab_distro` is the tab's WSL distro, if any.
+/// `tab_distro` is the tab's WSL distro, if any. With `global` (the Search
+/// panel's), paths are shown in full, and the menus lack the Files panel's
+/// cwd and selection items.
 #[allow(clippy::too_many_arguments)]
 pub fn deep_search_results(
     search: &DeepSearch,
     name_filter: &str,
     selected: &HashSet<PathBuf>,
+    listed: &Listed,
     bookmarks: &[PathBuf],
     home: Option<&Path>,
     tab_distro: Option<&str>,
+    global: bool,
     ui: &mut Ui,
 ) -> Option<RowAction> {
     if let Some(e) = &search.error {
@@ -75,10 +82,11 @@ pub fn deep_search_results(
         return None;
     }
     let rel = |p: &Path| {
-        p.strip_prefix(&search.root)
-            .unwrap_or(p)
-            .display()
-            .to_string()
+        if global {
+            render_with_tilde(p, home)
+        } else {
+            search.rel(p).display().to_string()
+        }
     };
 
     let rows: Vec<Row> = if name_filter.is_empty() {
@@ -196,7 +204,7 @@ pub fn deep_search_results(
             .auto_shrink([false, false])
             .show_rows(ui, row_height, rows.len(), |ui, range| {
                 // Under the rows, so it only gets clicks that miss them.
-                if let Some(a) = file_browser::background_action(ui) {
+                if let Some(a) = file_browser::background_action(ui, !global) {
                     action = Some(a);
                 }
                 file_browser::drag_autoscroll(ui);
@@ -277,6 +285,8 @@ pub fn deep_search_results(
                         is_folder: hit.is_folder,
                         tab_distro,
                         renamable: false,
+                        global,
+                        listed,
                     };
                     if let Some(a) = file_browser::row_action(ui, &resp, row) {
                         action = Some(a);
@@ -328,41 +338,75 @@ pub fn search_box_with_id(ui: &mut Ui, buf: &mut String, id: Id) -> bool {
     .changed()
 }
 
-/// The Files panel's Deep search box, followed on its row by the switch
-/// between searching file names and contents and the regex toggle (see
-/// `crate::deep_search`), or if that would squeeze the box below
-/// [DEEP_SEARCH_MIN_WIDTH], with those on a row of their own under it. A
-/// search starts once typing pauses for [DEEP_SEARCH_DELAY], or at once on
-/// Enter (which also re-runs an unchanged one) or a toggle; clearing the box
-/// ends it. Also takes in the running search's latest results.
+/// The Files panel's Deep search bar (see [deep_search_input]). Also takes
+/// in the running search's latest results.
 pub fn deep_search_bar(state: &mut State, ui: &mut Ui) {
+    let ui_state = &mut state.ui;
+    let input = DeepSearchInput {
+        query: &mut ui_state.deep_search,
+        edited: &mut ui_state.deep_search_edited,
+        opts: &mut ui_state.deep_search_opts,
+    };
+    if deep_search_input(ui, input, deep_search_id(), false) {
+        state.start_deep_search(ui.ctx());
+    }
+
+    if let Some(s) = &mut state.deep_search {
+        s.poll();
+    }
+}
+
+/// What a [deep_search_input] edits.
+pub struct DeepSearchInput<'a> {
+    pub query: &'a mut String,
+    /// When `query` was last edited (egui's `InputState::time`), until the
+    /// search for it starts.
+    pub edited: &'a mut Option<f64>,
+    pub opts: &'a mut deep_search::Options,
+}
+
+/// A Deep search box, followed on its row by the switch between searching
+/// file names and contents and the regex toggle (see `crate::deep_search`),
+/// or if that would squeeze the box below [DEEP_SEARCH_MIN_WIDTH], with
+/// those on a row of their own under it. Returns whether to start the
+/// search: once typing pauses for [DEEP_SEARCH_DELAY], or at once on Enter
+/// (which also re-runs an unchanged one) or a toggle; or to end it, on
+/// clearing the box. `global` is for the Search panel's, which searches its
+/// dirs rather than the cwd.
+pub fn deep_search_input(ui: &mut Ui, input: DeepSearchInput, id: Id, global: bool) -> bool {
     let now = ui.input(|i| i.time);
-    let opts = &mut state.ui.deep_search_opts;
-    let buf = &mut state.ui.deep_search;
+    let DeepSearchInput {
+        query,
+        edited,
+        opts,
+    } = input;
 
     // Give or take a point of rounding, so the Files panel's row, which
     // leaves exactly this much for it, can't tip it into two.
-    let beside = ui.available_width() + 1.0 >= deep_search_min_width(ui);
+    let beside = ui.available_width() + 1.0 >= deep_search_min_width_of(ui, id);
 
     // Whether to re-run the search.
     let (mut run_now, resp) = if beside {
         right_to_left_row(ui, |ui| {
-            let toggled = deep_search_toggles(ui, opts);
-            (toggled, deep_search_box(ui, buf, opts.file_names))
+            let toggled = deep_search_toggles(ui, opts, id);
+            (
+                toggled,
+                deep_search_box(ui, query, opts.file_names, id, global),
+            )
         })
     } else {
-        let resp = deep_search_box(ui, buf, opts.file_names);
+        let resp = deep_search_box(ui, query, opts.file_names, id, global);
         (
-            right_to_left_row(ui, |ui| deep_search_toggles(ui, opts)),
+            right_to_left_row(ui, |ui| deep_search_toggles(ui, opts, id)),
             resp,
         )
     };
 
     if resp.changed() {
-        if state.ui.deep_search.is_empty() {
+        if query.is_empty() {
             run_now = true;
         } else {
-            state.ui.deep_search_edited = Some(now);
+            *edited = Some(now);
         }
     }
 
@@ -371,18 +415,19 @@ pub fn deep_search_bar(state: &mut State, ui: &mut Ui) {
     }
 
     if run_now {
-        state.start_deep_search(ui.ctx());
-    } else if let Some(t) = state.ui.deep_search_edited {
-        let wait = t + DEEP_SEARCH_DELAY - now;
-        if wait > 0.0 {
-            ui.ctx().request_repaint_after_secs(wait as f32);
-        } else {
-            state.start_deep_search(ui.ctx());
-        }
+        return true;
     }
-    if let Some(s) = &mut state.deep_search {
-        s.poll();
+
+    let Some(t) = *edited else {
+        return false;
+    };
+    let wait = t + DEEP_SEARCH_DELAY - now;
+    if wait > 0.0 {
+        ui.ctx().request_repaint_after_secs(wait as f32);
+        return false;
     }
+
+    true
 }
 
 /// Act on [FOCUS_DEEP_SEARCH] if it was pressed this frame, and remove its
@@ -425,47 +470,71 @@ pub fn deep_search_id() -> Id {
 /// How wide [deep_search_bar] needs to be to keep its toggles on the box's
 /// row: the box's minimum, plus the toggles as last drawn.
 pub fn deep_search_min_width(ui: &Ui) -> f32 {
+    deep_search_min_width_of(ui, deep_search_id())
+}
+
+/// [deep_search_min_width] for the [deep_search_input] with this `id`.
+fn deep_search_min_width_of(ui: &Ui, id: Id) -> f32 {
     let toggles = ui
         .ctx()
-        .data(|d| d.get_temp::<f32>(toggles_width_id()))
+        .data(|d| d.get_temp::<f32>(toggles_width_id(id)))
         .unwrap_or(0.0);
     DEEP_SEARCH_MIN_WIDTH + ui.spacing().item_spacing.x + toggles
 }
 
-/// Where [deep_search_toggles] keeps its width for [deep_search_min_width].
-fn toggles_width_id() -> Id {
-    deep_search_id().with("toggles_width")
+/// Where [deep_search_toggles] keeps its width for
+/// [deep_search_min_width_of].
+fn toggles_width_id(id: Id) -> Id {
+    id.with("toggles_width")
 }
 
 /// The Deep search box itself, filling what's left of its row.
-fn deep_search_box(ui: &mut Ui, buf: &mut String, file_names: bool) -> Response {
+fn deep_search_box(
+    ui: &mut Ui,
+    buf: &mut String,
+    file_names: bool,
+    id: Id,
+    global: bool,
+) -> Response {
     let what = if file_names {
         "names of every file and folder"
     } else {
         "contents of every file"
     };
+    let (hint, scope, shortcut) = if global {
+        (
+            "Search",
+            "the folders selected below and their subfolders",
+            String::new(),
+        )
+    } else {
+        let keys = ui.ctx().format_shortcut(&FOCUS_DEEP_SEARCH);
+        (
+            "Deep search",
+            "this folder and its subfolders",
+            format!("\n\n{keys} focuses it, searching names."),
+        )
+    };
 
     ui.add(
         TextEdit::singleline(buf)
-            .hint_text("Deep search")
+            .hint_text(hint)
             .desired_width(f32::INFINITY)
-            .id(deep_search_id()),
+            .id(id),
     )
     .on_hover_text(format!(
-        "Search the {what} in this folder and its subfolders, \
+        "Search the {what} in {scope}, \
          as ripgrep does: hidden and .gitignored files are skipped. \
-         Case-insensitive unless the search has a capital letter.\n\n\
-         {} focuses it, searching names.",
-        ui.ctx().format_shortcut(&FOCUS_DEEP_SEARCH)
+         Case-insensitive unless the search has a capital letter.{shortcut}"
     ))
 }
 
-/// The Deep search toggles, added right to left: the regex one, then
-/// Contents and Filenames. Returns whether the search should re-run.
-/// Remembers how wide they were for [deep_search_min_width], and redoes the
-/// frame if that changed (on the first, or with a new font size), as the
-/// bar's layout depends on it.
-fn deep_search_toggles(ui: &mut Ui, opts: &mut deep_search::Options) -> bool {
+/// The Deep search toggles of the box with this `id`, added right to left:
+/// the regex one, then Contents and Filenames. Returns whether the search
+/// should re-run. Remembers how wide they were for
+/// [deep_search_min_width_of], and redoes the frame if that changed (on the
+/// first, or with a new font size), as the bar's layout depends on it.
+fn deep_search_toggles(ui: &mut Ui, opts: &mut deep_search::Options, id: Id) -> bool {
     let regex = ui
         .add(Button::selectable(opts.regex, ".*"))
         .on_hover_text("Treat the Deep search as a regular expression, not plain text");
@@ -487,7 +556,7 @@ fn deep_search_toggles(ui: &mut Ui, opts: &mut deep_search::Options) -> bool {
         + contents.rect.width()
         + names.rect.width()
         + 2.0 * ui.spacing().item_spacing.x;
-    let id = toggles_width_id();
+    let id = toggles_width_id(id);
     let old = ui.ctx().data(|d| d.get_temp::<f32>(id));
     if old.is_none_or(|w| (w - width).abs() > 1.0) {
         ui.ctx().data_mut(|d| d.insert_temp(id, width));

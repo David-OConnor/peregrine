@@ -65,6 +65,28 @@ pub(super) fn text(ui: &Ui, response: &Response, horizontal: bool) {
     auto_scroll(ui, response.dragged_by(PointerButton::Primary), horizontal);
 }
 
+/// Take either the platform's copy event or a direct Ctrl/Cmd+C press.
+pub(super) fn take_copy(ui: &Ui) -> bool {
+    ui.input_mut(|i| {
+        let before = i.events.len();
+        i.events.retain(|event| match event {
+            Event::Copy => false,
+            Event::Key {
+                key: Key::C,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                !modifiers.matches_exact(Modifiers::CTRL)
+                    && !modifiers.matches_exact(Modifiers::COMMAND)
+            }
+            _ => true,
+        });
+
+        i.events.len() < before
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Cursor {
     piece: usize,
@@ -209,11 +231,13 @@ impl Markdown {
                     character: self.texts[piece].galley.text().chars().count(),
                 });
             }
-            if ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy))) {
-                if let Some(text) = self.selected_text() {
-                    ui.ctx().copy_text(text);
-                }
+
+            if take_copy(ui)
+                && let Some(text) = self.selected_text()
+            {
+                ui.ctx().copy_text(text);
             }
+
             if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.anchor = None;
                 self.primary = None;

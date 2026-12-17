@@ -1,4 +1,5 @@
-//! The Files panel's Deep search: a RipGrep interface.
+//! Deep search, a RipGrep interface: for the Files panel's current dir, and
+//! the Search panel's set of dirs.
 
 use std::{
     ops::Range,
@@ -74,8 +75,8 @@ pub enum Row {
 /// until [DeepSearch::done]; [DeepSearch::poll] collects what they've found
 /// so far. [DeepSearch::abort] or dropping it stops them.
 pub struct DeepSearch {
-    /// The dir searched.
-    pub root: PathBuf,
+    /// The dirs searched.
+    pub roots: Vec<PathBuf>,
     pub opts: Options,
     /// Files with matches, sorted by path.
     pub hits: Vec<FileHit>,
@@ -93,13 +94,13 @@ pub struct DeepSearch {
 }
 
 impl DeepSearch {
-    /// Start searching the files under `root` for `query`, as `opts` says.
+    /// Start searching the files under `roots` for `query`, as `opts` says.
     /// Case-insensitive unless `query` has an uppercase letter (ripgrep's
     /// `--smart-case`). `ctx` is asked to repaint as results come in, and
     /// when the search finishes.
-    pub fn start(root: PathBuf, query: &str, opts: Options, ctx: egui::Context) -> Self {
+    pub fn start(roots: Vec<PathBuf>, query: &str, opts: Options, ctx: egui::Context) -> Self {
         let mut s = Self {
-            root: root.clone(),
+            roots: roots.clone(),
             opts,
             hits: Vec::new(),
             rows: Vec::new(),
@@ -128,7 +129,7 @@ impl DeepSearch {
         let incomplete = Arc::clone(&s.incomplete_files);
         thread::spawn(move || {
             search(
-                &root,
+                &roots,
                 &matcher,
                 opts.file_names,
                 &tx,
@@ -201,6 +202,14 @@ impl DeepSearch {
         }
     }
 
+    /// `path`, a hit, relative to the root it was found under.
+    pub fn rel<'a>(&self, path: &'a Path) -> &'a Path {
+        self.roots
+            .iter()
+            .find_map(|r| path.strip_prefix(r).ok())
+            .unwrap_or(path)
+    }
+
     /// Whether `path` is one of the files found.
     pub fn has_file(&self, path: &Path) -> bool {
         self.hits.iter().any(|h| h.path == path)
@@ -213,13 +222,13 @@ impl Drop for DeepSearch {
     }
 }
 
-/// Walk `root` as ripgrep does — in parallel, skipping hidden entries and
+/// Walk `roots` as ripgrep does — in parallel, skipping hidden entries and
 /// whatever `.gitignore`, `.ignore` and `.rgignore` files exclude — and send
 /// each file with matches (in its name, if `file_names`, else its contents)
 /// to `tx`. Returns once the walk finishes, is cancelled, or has found
 /// [MAX_MATCHES] matches.
 fn search(
-    root: &Path,
+    roots: &[PathBuf],
     matcher: &RegexMatcher,
     file_names: bool,
     tx: &Sender<FileHit>,
@@ -227,8 +236,15 @@ fn search(
     incomplete: &AtomicUsize,
     ctx: &egui::Context,
 ) {
+    let Some((first, rest)) = roots.split_first() else {
+        return;
+    };
+
     let found = AtomicUsize::new(0);
-    let mut walk = WalkBuilder::new(root);
+    let mut walk = WalkBuilder::new(first);
+    for root in rest {
+        walk.add(root);
+    }
     walk.add_custom_ignore_filename(".rgignore");
     walk.threads(SEARCH_THREADS);
 
@@ -250,8 +266,8 @@ fn search(
             let Ok(entry) = entry else {
                 return WalkState::Continue;
             };
-            // Folders only have names to match, and `root` itself (depth 0)
-            // isn't a result.
+            // Folders only have names to match, and the roots themselves
+            // (depth 0) aren't results.
             let (is_file, is_folder) = entry
                 .file_type()
                 .map_or((false, false), |t| (t.is_file(), t.is_dir()));

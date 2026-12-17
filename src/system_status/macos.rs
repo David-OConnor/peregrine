@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     ffi::{CStr, c_char, c_int, c_void},
+    io,
     mem::{MaybeUninit, size_of},
     ptr::{null, null_mut},
 };
@@ -8,6 +9,19 @@ use std::{
 use super::{CoreTimes, CpuTimes, Disk, Gpu, Hardware, Memory, Volume, processes::Reading};
 
 pub const PROCESS_MEMORY: &str = "Physical footprint, as Activity Monitor shows";
+
+/// Asks process `pid` to end (SIGTERM), as `kill` does.
+pub fn terminate(pid: u32) -> io::Result<()> {
+    let pid =
+        libc::pid_t::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+
+    // SAFETY: no pointers.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
 
 /// Keeps each process's name and parent, so they need looking up once. A kept
 /// parent can be stale only once it's exited, which [Reading::parent] allows.
