@@ -47,7 +47,7 @@ use crate::{
     files::{FileDetails, FolderSize, SelectionSummary, format_size, open_with_default_app},
     path_color::{self},
     render_with_tilde, run_command,
-    state::{FileRename, State},
+    state::{DirType, FileRename, State},
     submit_command,
     viewer::{ImagePreview, can_view},
 };
@@ -239,6 +239,7 @@ enum ListAction {
     /// double-click does in Explorer / a Linux file manager.
     OpenFile(PathBuf),
     RemoveBookmark(usize),
+    SetBookmarkType(PathBuf, DirType),
     /// Move the bookmark the Bookmarks panel shows as the first number to
     /// the second, as dragging it there does. See [State::move_bookmark].
     MoveBookmark(usize, usize),
@@ -485,6 +486,9 @@ fn apply_action(state: &mut State, action: Option<ListAction>) {
                 );
                 let _ = state.save();
             }
+        }
+        Some(ListAction::SetBookmarkType(path, kind)) => {
+            state.bookmark_types.insert(path, kind);
         }
         Some(ListAction::MoveBookmark(from, to)) => state.move_bookmark(from, to),
         Some(ListAction::RemoveRecentDir(p)) => {

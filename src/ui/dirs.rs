@@ -8,8 +8,8 @@ use std::{
 
 use eframe::epaint::{Color32, FontId, text::LayoutJob};
 use egui::{
-    Button, CursorIcon, Modal, PointerButton, Pos2, Rangef, Rect, RichText, ScrollArea, Sense,
-    Stroke, TextFormat, TextStyle, Ui,
+    Align2, Atom, AtomExt, Button, CornerRadius, CursorIcon, Modal, PointerButton, Pos2, Rangef,
+    Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, TextStyle, Ui,
 };
 use serde::{Deserialize, Serialize};
 use shell::DirList;
@@ -18,7 +18,7 @@ use crate::{
     OutType, path_color,
     path_color::Part,
     render_with_tilde,
-    state::State,
+    state::{DirType, State},
     ui,
     ui::{
         ListAction, file_browser, search, terminal,
@@ -54,11 +54,46 @@ pub enum BookmarkSort {
     Custom,
 }
 
-/// Bookmarks column. Narrower than the other side columns: bookmark paths are
-/// truncated (to [DEFAULT_DIR_LABEL_LEN] chars unless the user changes it), so
-/// this only needs to fit the `"<i>: "` prefix plus that path and the trailing
-/// `x` button.
-pub(super) const BOOKMARK_COL_WIDTH: f32 = 170.;
+const DIR_TYPES: [(DirType, &str); 6] = [
+    (DirType::CodeProject, "Code project"),
+    (DirType::NonCodeProject, "Non-code project"),
+    (DirType::Grouping, "Grouping"),
+    (DirType::Documents, "Documents"),
+    (DirType::Data, "Data"),
+    (DirType::Other, "Other"),
+];
+
+impl DirType {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::CodeProject => "C",
+            Self::NonCodeProject => "P",
+            Self::Grouping => "G",
+            Self::Documents => "Do",
+            Self::Data => "Da",
+            Self::Other => "O",
+        }
+    }
+
+    pub(super) fn color(self) -> Color32 {
+        match self {
+            Self::CodeProject => Color32::from_rgb(103, 181, 255),
+            Self::NonCodeProject => Color32::from_rgb(255, 133, 147),
+            Self::Grouping => Color32::from_rgb(189, 151, 247),
+            Self::Documents => Color32::from_rgb(255, 166, 91),
+            Self::Data => Color32::from_rgb(74, 207, 169),
+            Self::Other => Color32::from_rgb(168, 178, 192),
+        }
+    }
+}
+
+const MIN_TAG_WIDTH: f32 = 20.;
+
+fn tag_width(ui: &Ui) -> f32 {
+    MIN_TAG_WIDTH.max(1.7 * TextStyle::Button.resolve(ui.style()).size)
+}
+
+pub(super) const BOOKMARK_COL_WIDTH: f32 = RECENT_DIRS_COL_WIDTH + MIN_TAG_WIDTH;
 /// Recent-dirs column. Paths are truncated like bookmarks, with the same
 /// `"<i>: "` prefix and trailing `x`.
 pub(super) const RECENT_DIRS_COL_WIDTH: f32 = 170.;
@@ -197,6 +232,7 @@ fn dir_button(
     path: &Path,
     opts: DirLabelOpts,
     highlight: Option<RowHighlight>,
+    tag: Option<DirType>,
 ) -> egui::Response {
     let dark = ui.visuals().dark_mode;
     let text_color = if highlight.is_some() && !dark {
@@ -206,13 +242,43 @@ fn dir_button(
     };
     let parts = dir_parts(path, opts, dark);
     let whole = !opts.names && parts_len(&parts) <= opts.max_len;
-    let mut button = Button::new(dir_label(ui, prefix, parts, opts.max_len, text_color));
+
+    let label = dir_label(ui, prefix, parts, opts.max_len, text_color);
+    let mut button = if tag.is_some() {
+        let space = Atom::default().atom_size(egui::vec2(tag_width(ui), 0.));
+
+        Button::new((space, label)).gap(0.)
+    } else {
+        Button::new(label)
+    };
 
     if let Some(h) = highlight {
         button = button.fill(h.fill(dark));
     }
 
     let resp = ui.add(button);
+    if let Some(kind) = tag
+        && ui.is_rect_visible(resp.rect)
+    {
+        let mut rect = resp.rect;
+        rect.set_width(tag_width(ui));
+        let radius = CornerRadius {
+            ne: 0,
+            se: 0,
+            ..ui.style().interact(&resp).corner_radius
+        };
+        ui.painter().rect_filled(rect, radius, kind.color());
+
+        let size = TextStyle::Button.resolve(ui.style()).size;
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            kind.tag(),
+            FontId::new(size, ui::bold_family()),
+            BOOKMARKED_TEXT,
+        );
+    }
+
     if whole {
         resp
     } else {
@@ -597,8 +663,9 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
             let label_chars = dir_label_chars(ui, state.dir_bookmarks.iter(), opts);
             let indent = ui.spacing().indent;
             let depth = sorted.iter().map(|r| r.lines.len()).max().unwrap_or(0);
-            let min_width =
-                dir_col_width(ui, prefix_chars, label_chars, &['x']) + depth as f32 * indent;
+            let min_width = dir_col_width(ui, prefix_chars, label_chars, &['x'])
+                + tag_width(ui)
+                + depth as f32 * indent;
             let single_column =
                 state.ui.bookmarks_filter.len() == 1 || ui::list_column_count(ui, min_width) == 1;
 
@@ -629,7 +696,9 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
                     ui.add_space(lines.len() as f32 * indent);
 
                     let highlight = row_highlight(state, bm, false);
-                    let mut resp = dir_button(ui, format!("{n}: "), bm, opts, highlight);
+                    let kind = state.bookmark_type(bm);
+                    let mut resp =
+                        dir_button(ui, format!("{n}: "), bm, opts, highlight, Some(kind));
                     if draggable {
                         // A press that moves becomes a drag; one that doesn't
                         // is still a click.
@@ -648,6 +717,26 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
                     resp.context_menu(|ui| {
                         if ui.button(listed.toggle_label(bm)).clicked() {
                             action = Some(ListAction::ToggleSearch(bm.clone()));
+                        }
+
+                        ui.separator();
+                        let size =
+                            egui::vec2(tag_width(ui), ui.text_style_height(&TextStyle::Body));
+                        for (category, label) in DIR_TYPES {
+                            let tag = RichText::new(format!(" {} ", category.tag()))
+                                .background_color(category.color())
+                                .color(BOOKMARKED_TEXT)
+                                .atom_size(size);
+
+                            if ui.radio(kind == category, (tag, label)).clicked() {
+                                action = Some(ListAction::SetBookmarkType(bm.clone(), category));
+                                ui.close();
+                            }
+                        }
+
+                        ui.separator();
+                        if ui.button("Remove from bookmarks").clicked() {
+                            action = Some(ListAction::RemoveBookmark(i));
                         }
                     });
 
@@ -747,7 +836,7 @@ pub(super) fn dir_history(state: &mut State, ui: &mut Ui) {
                 let bookmarked = state.dir_bookmarks.contains(&r.path);
                 let row = ui.horizontal(|ui| {
                     let highlight = row_highlight(state, &r.path, bookmarked);
-                    let resp = dir_button(ui, format!("{i}: "), &r.path, opts, highlight);
+                    let resp = dir_button(ui, format!("{i}: "), &r.path, opts, highlight, None);
                     if let Some(a) = dir_click(&resp, &r.path, DirList::RecentDirs) {
                         action = Some(a);
                     }

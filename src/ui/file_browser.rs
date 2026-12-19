@@ -19,7 +19,7 @@ use crate::{
     drag_out,
     files::{self, FileSort, FilesView, SortKey},
     path_color, render_with_tilde,
-    state::{FileCreate, FileRename, State},
+    state::{DirType, FileCreate, FileRename, State},
     ui,
     ui::{
         ListAction,
@@ -994,10 +994,8 @@ fn grid_arrow_target(key: Key, from: Option<usize>, len: usize, columns: usize) 
 /// they fit, or a grid of icons (see [draw]). `search_changed` and
 /// `arrow_moved` say the selection just moved, to be scrolled into view.
 fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: bool) {
-    let home = state.home.clone();
-    let listed = state.ui.search_panel.listed(home.as_deref());
+    let listed = state.ui.search_panel.listed(state.home.as_deref());
 
-    let selected = &state.selection.paths;
     let cut = state.ui.clipboard.sys.cut_paths();
     let lead = state.selected_file.as_ref().map(|d| d.path.as_path());
     let tab_distro = state.here().map(|h| h.distro);
@@ -1007,22 +1005,10 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
 
     let mut rename_done: Option<bool> = None;
 
-    let look = |f: &BrowserFile| {
-        let is_selected = selected.contains(&f.path);
-        let cut = cut.contains(&f.path);
-        EntryLook::new(
-            f,
-            is_selected,
-            cut,
-            &state.dir_bookmarks,
-            home.as_deref(),
-            dark,
-        )
-    };
-
-    let items = &state.ui.browser_files_filter;
     let position = |path: &Path| {
-        items
+        state
+            .ui
+            .browser_files_filter
             .iter()
             .position(|&i| state.browser_files[i].path == path)
     };
@@ -1047,6 +1033,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
             background = background_action(ui, true);
             drag_autoscroll(ui);
 
+            let items = &state.ui.browser_files_filter;
             if items.is_empty() {
                 if !state.ui.files_search.is_empty() {
                     ui.label(RichText::new("No matches.").italics().weak());
@@ -1067,7 +1054,13 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
                     ui.new_child(egui::UiBuilder::new().id(id).max_rect(layout.cell(n)));
                 let ui = &mut child;
 
-                let entry = look(f);
+                let entry = EntryLook::new(
+                    state,
+                    f,
+                    state.selection.paths.contains(&f.path),
+                    cut.contains(&f.path),
+                    dark,
+                );
                 let rename = row_rename(&mut state.ui.rename, &f.path);
                 let resp = if let Some(grid) = &layout.icons {
                     let sense = if rename.is_some() {
@@ -1241,8 +1234,7 @@ impl FileLayout {
 /// How a Files entry is drawn, in either view, or the tree.
 pub(super) struct EntryLook {
     is_selected: bool,
-    /// A bookmarked folder, not selected, drawn on the Recent dirs green.
-    bookmarked: bool,
+    bookmark: Option<DirType>,
     /// On the clipboard to be moved; its icon is ghosted.
     cut: bool,
     file_type: Option<file_icons::FileType>,
@@ -1252,18 +1244,15 @@ pub(super) struct EntryLook {
 
 impl EntryLook {
     /// `f`'s look when `is_selected`, and `cut` to the clipboard.
-    /// `bookmarks` are the bookmarked dirs.
     pub(super) fn new(
+        state: &State,
         f: &BrowserFile,
         is_selected: bool,
         cut: bool,
-        bookmarks: &[PathBuf],
-        home: Option<&Path>,
         dark: bool,
     ) -> Self {
-        // A bookmarked folder is drawn on the same green as in Recent dirs,
-        // unless it's selected so the selection shows.
-        let bookmarked = f.is_folder && !is_selected && bookmarks.contains(&f.path);
+        let bookmark = (f.is_folder && state.dir_bookmarks.contains(&f.path))
+            .then(|| state.bookmark_type(&f.path));
         let file_type = if f.is_folder {
             None
         } else {
@@ -1272,11 +1261,11 @@ impl EntryLook {
 
         let mut color = None;
         if f.is_folder {
-            if bookmarked && !dark {
+            if bookmark.is_some() && !is_selected && !dark {
                 color = Some(BOOKMARKED_TEXT);
             }
             // Same color this folder has in any path shown elsewhere.
-            let path = render_with_tilde(&f.path, home);
+            let path = render_with_tilde(&f.path, state.home.as_deref());
             if let Some(c) = path_color::last_color(&path, Some("~"), dark) {
                 color = Some(c);
             }
@@ -1288,11 +1277,15 @@ impl EntryLook {
 
         Self {
             is_selected,
-            bookmarked,
+            bookmark,
             cut,
             file_type,
             color,
         }
+    }
+
+    fn highlight_bookmark(&self) -> bool {
+        self.bookmark.is_some() && !self.is_selected
     }
 }
 
@@ -1362,7 +1355,7 @@ pub(super) fn entry_row(
         .truncate()
         .sense(Sense::click_and_drag())
         .min_size(egui::vec2(ui.available_width(), 0.0));
-    if look.bookmarked {
+    if look.highlight_bookmark() {
         row = row
             .fill(bookmarked_fill(ui.visuals().dark_mode))
             .frame_when_inactive(true);
@@ -1429,8 +1422,8 @@ impl IconGrid {
 
         // As a selectable button's frame.
         let visuals = ui.style().interact_selectable(resp, look.is_selected);
-        if look.is_selected || look.bookmarked || resp.hovered() {
-            let fill = if look.bookmarked {
+        if look.is_selected || look.bookmark.is_some() || resp.hovered() {
+            let fill = if look.highlight_bookmark() {
                 bookmarked_fill(ui.visuals().dark_mode)
             } else {
                 visuals.weak_bg_fill
@@ -1445,7 +1438,13 @@ impl IconGrid {
         }
 
         if f.is_folder {
-            file_icons::paint_folder(ui, icon_rect, self.icon, look.cut);
+            file_icons::paint_folder(
+                ui,
+                icon_rect,
+                self.icon,
+                look.cut,
+                look.bookmark.map(DirType::color),
+            );
         } else {
             file_icons::paint_large(ui, icon_rect, look.file_type, self.icon, look.cut);
         }

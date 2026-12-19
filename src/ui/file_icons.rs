@@ -253,33 +253,23 @@ pub(super) fn paint_large(ui: &Ui, rect: Rect, t: Option<FileType>, size: f32, c
 }
 
 /// Paint a grid folder `size` tall, centered in `rect`; ghosted if `cut`.
-pub(super) fn paint_folder(ui: &Ui, rect: Rect, size: f32, cut: bool) {
+pub(super) fn paint_folder(ui: &Ui, rect: Rect, size: f32, cut: bool, color: Option<Color32>) {
     let painter = icon_painter(ui, cut);
+    let front = color.unwrap_or(FOLDER_FRONT);
+    let back = color.map_or(FOLDER_BACK, shade);
     let r = Rect::from_center_size(rect.center(), vec2(size, 0.8 * size));
     let radius = 0.06 * size;
     let at = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.top() + y * r.height());
 
     // The back, with its tab at the top left.
-    painter.rect_filled(
-        Rect::from_min_max(r.min, at(0.42, 0.3)),
-        radius,
-        FOLDER_BACK,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(at(0.0, 0.12), r.max),
-        radius,
-        FOLDER_BACK,
-    );
+    painter.rect_filled(Rect::from_min_max(r.min, at(0.42, 0.3)), radius, back);
+    painter.rect_filled(Rect::from_min_max(at(0.0, 0.12), r.max), radius, back);
     painter.rect_filled(
         Rect::from_min_max(at(0.07, 0.2), at(0.93, 1.0)),
         radius,
         FOLDER_PAPER,
     );
-    painter.rect_filled(
-        Rect::from_min_max(at(0.0, 0.32), r.max),
-        radius,
-        FOLDER_FRONT,
-    );
+    painter.rect_filled(Rect::from_min_max(at(0.0, 0.32), r.max), radius, front);
 }
 
 /// Paint `t`'s icon `size` tall, centered in `slot`; with `filled`, its
@@ -448,7 +438,7 @@ fn outlined_page(shapes: &mut Vec<Shape>, page: Rect, stroke: Stroke, fill: Colo
     shapes.push(Shape::line(crease, stroke));
 }
 
-/// `color` a shade darker, for a folded corner or an atom.
+/// A darker shade for icon details.
 fn shade(color: Color32) -> Color32 {
     color.lerp_to_gamma(Color32::BLACK, 0.3)
 }

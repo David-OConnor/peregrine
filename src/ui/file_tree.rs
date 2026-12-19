@@ -219,14 +219,8 @@ fn contents(state: &mut State, ui: &mut Ui) {
     let look = |f: &BrowserFile| {
         let is_selected = f.path == cwd || state.selection.paths.contains(&f.path);
         let cut = cut.contains(&f.path);
-        EntryLook::new(
-            f,
-            is_selected,
-            cut,
-            &state.dir_bookmarks,
-            home.as_deref(),
-            dark,
-        )
+
+        EntryLook::new(state, f, is_selected, cut, dark)
     };
     let measure = RowMeasure::new(ui);
     let mut action = None;

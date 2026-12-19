@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     env, io,
     path::{Path, PathBuf},
     sync::{
@@ -11,6 +11,7 @@ use std::{
 };
 
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use shell::{
     BrowserFile, CompletionSources, DirList, HintCache, HistoryItem, InputHint, NavState, OpenTabs,
     RecentDir, RemoteTerminal, apply_completion, complete_input, current_branch, dir_missing,
@@ -446,6 +447,17 @@ pub fn listing_shows(f: &BrowserFile, attr: bool, dot: bool) -> bool {
     (!f.hidden_attr && !is_dot) || (attr && f.hidden_attr) || (dot && is_dot)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirType {
+    CodeProject,
+    NonCodeProject,
+    Grouping,
+    Documents,
+    Data,
+    #[default]
+    Other,
+}
+
 pub struct State {
     pub ui: StateUi,
     /// Cached.
@@ -460,6 +472,8 @@ pub struct State {
     /// User-controlled list of directory bookmarks that can be easily
     /// navigated to.
     pub dir_bookmarks: Vec<PathBuf>,
+    /// Bookmark categories saved with the GUI settings. Missing entries are Other.
+    pub bookmark_types: HashMap<PathBuf, DirType>,
     /// Paths we've execute commands from. Works in a similar way to bookmarks.
     pub recent_dirs: Vec<RecentDir>,
     pub remote_terminals: Vec<RemoteTerminal>,
@@ -592,6 +606,7 @@ impl Default for State {
             cmd_colors: CmdColors::default(),
             cwd: vec![cwd],
             dir_bookmarks: Vec::new(),
+            bookmark_types: HashMap::new(),
             recent_dirs: Vec::new(),
             remote_terminals: Vec::new(),
             clone_roots: Vec::new(),
@@ -1705,6 +1720,7 @@ impl State {
             cmd_colors: CmdColors::default(),
             cwd,
             dir_bookmarks: loaded.bookmarks,
+            bookmark_types: HashMap::new(),
             recent_dirs: loaded.recent_dirs,
             remote_terminals: loaded.remote_terminals,
             clone_roots: loaded.clone_roots,
@@ -2020,6 +2036,7 @@ impl State {
         let bookmarks = &self.dir_bookmarks;
         self.bookmark_order.retain(|p| bookmarks.contains(p));
         self.bookmark_visits.retain(|p| bookmarks.contains(p));
+        self.bookmark_types.retain(|p, _| bookmarks.contains(p));
 
         self.ui.bookmarks_sorted = ui::dirs::sort_bookmarks(
             bookmarks,
@@ -2041,6 +2058,10 @@ impl State {
             })
             .map(|(pos, _)| pos)
             .collect();
+    }
+
+    pub fn bookmark_type(&self, path: &Path) -> DirType {
+        self.bookmark_types.get(path).copied().unwrap_or_default()
     }
 
     /// The `dir_bookmarks` index of the bookmark the Bookmarks panel shows as
