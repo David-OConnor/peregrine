@@ -1,7 +1,9 @@
-//! Variable-height scrollback virtualization. Heights are measured once with
-//! uncached layout; only visible lines enter egui's much larger galley cache.
+//! Variable-height scrollback. Only visible lines enter egui's galley cache.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use egui::{
     Color32, Context, CursorIcon, Event, FontId, Galley, Id, Key, KeyboardShortcut, Modifiers,
@@ -39,29 +41,58 @@ fn galley(ui: &Ui, line: &Line, font: &FontId, width: f32) -> Arc<Galley> {
     ui.fonts_mut(|fonts| fonts.layout_job(line.job(font, color(line.kind), width)))
 }
 
-fn measure(out: &mut Output, ui: &Ui, font: &FontId, width: f32) {
+fn row_at(offsets: &[f32], y: f32) -> usize {
+    offsets
+        .partition_point(|&at| at <= y)
+        .saturating_sub(1)
+        .min(offsets.len().saturating_sub(2))
+}
+
+/// Keep the top line in place as rows above it rewrap or leave scrollback.
+fn top_line(out: &Output, y: f32) -> (usize, f32) {
+    let (Some(previous), Some(first)) = (out.first_measured, out.lines.front()) else {
+        return (0, 0.);
+    };
+
+    let old = row_at(&out.offsets, y);
+    let removed = first.id.saturating_sub(previous) as usize;
+    if old < removed {
+        return (0, 0.);
+    }
+
+    (
+        (old - removed).min(out.lines.len() - 1),
+        y - out.offsets[old],
+    )
+}
+
+/// Measure the viewport first. Offscreen lines keep estimated heights until measured.
+fn measure(out: &mut Output, ui: &Ui, font: &FontId, width: f32, viewport: Rect) -> f32 {
     let metrics = Metrics {
         font: font.clone(),
         width,
         pixels_per_point: ui.ctx().pixels_per_point(),
         spacing: ui.spacing().item_spacing.y,
     };
-    if out.metrics.as_ref() != Some(&metrics) {
+    let resized = out.metrics.as_ref() != Some(&metrics);
+    if !resized && out.measured_revision == Some(out.revision()) {
+        return viewport.min.y;
+    }
+
+    let (top, mut inset) = top_line(out, viewport.min.y);
+    if resized {
         for line in &mut out.lines {
             line.height = None;
         }
-        out.metrics = Some(metrics);
     }
-    out.offsets.clear();
-    out.offsets.push(0.);
-    let ppp = ui.ctx().pixels_per_point();
+
+    let spacing = metrics.spacing;
+    let ppp = metrics.pixels_per_point;
     let ascii_width = ui.fonts_mut(|fonts| {
         (b' '..=b'~')
             .map(|c| fonts.glyph_width(font, c as char))
             .fold(0., f32::max)
     });
-    // Use a laid-out sample so baseline/height rounding matches the galley,
-    // including fractional font sizes and display scale factors.
     let row_height = ui.fonts_mut(|fonts| {
         fonts
             .layout_no_wrap("Mg".into(), font.clone(), Color32::WHITE)
@@ -69,37 +100,95 @@ fn measure(out: &mut Output, ui: &Ui, font: &FontId, width: f32) {
             .y
     });
 
-    for line in &mut out.lines {
+    let visible_height = |line: &mut Line| {
+        if let Some(height) = line.height {
+            return height;
+        }
+
+        let height = galley(ui, line, font, width).size().y;
+        line.height = Some(height);
+
+        height
+    };
+
+    let mut remaining = viewport.height() + spacing;
+    let before = if out.follow_tail {
+        out.lines.len()
+    } else {
+        for (i, line) in out.lines.iter_mut().enumerate().skip(top) {
+            let height = visible_height(line) + spacing;
+            if i == top {
+                inset = inset.min((height - 1.).max(0.));
+                remaining += inset;
+            }
+
+            remaining -= height;
+            if remaining <= 0. {
+                break;
+            }
+        }
+
+        top
+    };
+
+    if remaining > 0. {
+        for line in out.lines.range_mut(..before).rev() {
+            remaining -= visible_height(line) + spacing;
+            if remaining <= 0. {
+                break;
+            }
+        }
+    }
+
+    // Defer expensive offscreen wrapping while the window is changing size.
+    let mut start = None;
+    let mut pending = false;
+    let mut y = 0.;
+    let mut old_y = 0.;
+    out.offsets.resize(out.lines.len() + 1, 0.);
+
+    for (i, line) in out.lines.iter_mut().enumerate() {
+        let old_end = out.offsets[i + 1];
         if line.height.is_none() {
             if line.text.len() as f32 * ascii_width + 2. <= width
                 && line.text.bytes().all(|b| (b' '..=b'~').contains(&b))
             {
-                // A conservative width bound proves these lines cannot wrap.
                 line.height = Some(row_height);
-            } else {
+            } else if !resized
+                && !pending
+                && start.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(1)
+            {
+                // Don't fill the galley cache with offscreen lines.
                 let job = Arc::new(line.job(font, color(line.kind), width));
-                // Measuring all retained rows through FontsView::layout_job
-                // would cache every offscreen glyph/mesh as well.
                 line.height =
                     Some(ui.fonts_mut(|fonts| {
                         egui::epaint::text::layout(fonts.fonts, ppp, job).size().y
                     }));
+            } else {
+                pending = true;
             }
         }
 
-        let height = line.height.unwrap();
-        out.offsets
-            .push(out.offsets.last().unwrap() + height + ui.spacing().item_spacing.y);
+        let estimate = (old_end - old_y - spacing).max(row_height);
+        y += line.height.unwrap_or(estimate) + spacing;
+        out.offsets[i + 1] = y;
+        old_y = old_end;
     }
 
+    out.metrics = Some(metrics);
     out.first_measured = out.lines.front().map(|line| line.id);
-}
+    out.measured_revision = (!pending).then(|| out.revision());
 
-fn row_at(out: &Output, y: f32) -> usize {
-    out.offsets
-        .partition_point(|&at| at <= y)
-        .saturating_sub(1)
-        .min(out.lines.len().saturating_sub(1))
+    if pending {
+        ui.request_repaint();
+    }
+
+    let bottom = (y - spacing - viewport.height()).max(0.);
+    if out.follow_tail {
+        return bottom;
+    }
+
+    (out.offsets[top] + inset).min(bottom)
 }
 
 pub(super) fn show(out: &mut Output, ui: &mut Ui) {
@@ -113,38 +202,24 @@ pub(super) fn show(out: &mut Output, ui: &mut Ui) {
 
     let font = TextStyle::Monospace.resolve(ui.style());
     let scroll_salt = ("term_out_scroll", out.id);
-    let mut scroll = ScrollArea::vertical()
+    let scroll = ScrollArea::vertical()
         .id_salt(scroll_salt)
         .auto_shrink([false, false])
-        .stick_to_bottom(true);
-    if let (Some(previous), Some(first)) = (out.first_measured, out.lines.front())
-        && first.id > previous
-    {
-        // Keep the same retained text in view when pruning the front while
-        // the user is reading older output. Sticky-tail behavior still wins
-        // for a viewport that was following the newest output.
-        let removed = (first.id - previous) as usize;
-        let height = out
-            .offsets
-            .get(removed)
-            .or(out.offsets.last())
-            .copied()
-            .unwrap_or(0.);
+        .stick_to_bottom(true)
+        .animated(false);
 
-        if let Some(state) = egui::scroll_area::State::load(
-            ui.ctx(),
-            ui.make_persistent_id(egui::IdSalt::new(scroll_salt)),
-        ) {
-            scroll = scroll.vertical_scroll_offset((state.offset.y - height).max(0.));
-        }
-    }
     let output = scroll.show_viewport(ui, |ui, viewport| {
         let width = ui.available_width().max(1.);
-        measure(out, ui, &font, width);
+        let offset = measure(out, ui, &font, width, viewport);
+        let shift = vec2(0., viewport.min.y - offset);
+        if shift.y != 0. {
+            ui.scroll_with_delta(shift);
+        }
 
+        let viewport = viewport.translate(-shift);
+        let origin = ui.max_rect().min + shift;
         let height =
             (out.offsets.last().copied().unwrap_or(0.) - ui.spacing().item_spacing.y).max(0.);
-        let origin = ui.max_rect().min;
         ui.set_min_height(height);
         let visible_rect = Rect::from_min_max(
             origin + viewport.min.to_vec2(),
@@ -175,7 +250,7 @@ pub(super) fn show(out: &mut Output, ui: &mut Ui) {
                 // Clamp to the viewport while dragging outside it; scrolling
                 // below brings further rows into the next bounded pass.
                 let pointer = visible_rect.clamp(pointer);
-                let i = row_at(out, pointer.y - origin.y);
+                let i = row_at(&out.offsets, pointer.y - origin.y);
                 let line = &out.lines[i];
                 let at = origin + vec2(0., out.offsets[i]);
                 let layout = galley(ui, line, &font, width);
@@ -239,8 +314,8 @@ pub(super) fn show(out: &mut Output, ui: &mut Ui) {
                 }
             }
 
-            let first = row_at(out, viewport.min.y).saturating_sub(1);
-            let last = (row_at(out, viewport.max.y) + 2).min(out.lines.len());
+            let first = row_at(&out.offsets, viewport.min.y).saturating_sub(1);
+            let last = (row_at(&out.offsets, viewport.max.y) + 2).min(out.lines.len());
             for i in first..last {
                 let line = &out.lines[i];
                 let at = origin + vec2(0., out.offsets[i]);
@@ -291,8 +366,9 @@ pub(super) fn show(out: &mut Output, ui: &mut Ui) {
         if !down {
             out.dragging = false;
         }
-        visible_rect
     });
+
+    out.follow_tail = output.state.offset.y >= output.content_size.y - output.inner_rect.height();
     clipboard::copy_output_on_right_click(ui, output.inner_rect, out.has_selection());
     if clipboard::take_output_copy(ui.ctx())
         && let Some(text) = out.selected_text()

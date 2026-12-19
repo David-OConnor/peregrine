@@ -151,6 +151,8 @@ pub fn handle_cmd(state: &mut State, cmd: &str, input: &str, args: &str, ctx: &e
             commands::sync(args, &cwd, &mut |kind, msg| {
                 state.push_out(msg, out_type_for(kind));
             });
+            state.refresh_branch();
+            state.refresh_browser_files();
         }
 
         "logs" => {
@@ -169,6 +171,8 @@ pub fn handle_cmd(state: &mut State, cmd: &str, input: &str, args: &str, ctx: &e
             commands::rust(args, &cwd, &mut |kind, msg| {
                 state.push_out(msg, out_type_for(kind));
             });
+            state.refresh_branch();
+            state.refresh_browser_files();
         }
 
         // Linux's own, in WSL.

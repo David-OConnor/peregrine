@@ -524,9 +524,7 @@ pub struct State {
     /// The state file's modified time when last read or written. A change
     /// means a CLI saved; see [Self::sync_saved].
     pub state_seen: Option<SystemTime>,
-    /// Cached git branch for each tab's cwd (parallel to `cwd`). `None`
-    /// when that tab's cwd isn't inside a repo. Refreshed by
-    /// `refresh_branch` after every command, cd, tab switch, or new tab.
+    /// Checked-out branch per tab, or `None` outside a repository.
     pub branch: Vec<Option<String>>,
     /// The branches of the active tab's repo, for the project bar's Git
     /// group. Read when it's first drawn after `refresh_branch` drops them
@@ -763,9 +761,7 @@ impl State {
         )
     }
 
-    /// Re-detect the git branch for the active tab's cwd. Called after
-    /// every command (a `git checkout` may have switched branches), after
-    /// `cd`, tab creation, and tab selection.
+    /// Refresh on navigation and when a command finishes.
     pub fn refresh_branch(&mut self) {
         let i = self.ui.active_tab;
         self.branch[i] = tab_branch(&self.cwd[i]);
@@ -918,7 +914,27 @@ impl State {
     /// a plain click does. Leaves nothing selected if `path` isn't shown
     /// (see [Self::shown_files]).
     pub fn select_file(&mut self, path: &Path) {
-        self.select_files(&[path.to_path_buf()]);
+        if self.deep_search.is_some() {
+            self.select_files(&[path.to_path_buf()]);
+
+            return;
+        }
+
+        if !self
+            .ui
+            .browser_files_filter
+            .iter()
+            .any(|&i| self.browser_files[i].path == path)
+        {
+            self.clear_file_selection();
+
+            return;
+        }
+
+        self.selection.anchor = Some(path.to_path_buf());
+        self.selection.paths.clear();
+        self.selection.paths.insert(path.to_path_buf());
+        self.set_lead(Some(path));
     }
 
     /// Select just the Files rows for those of `paths` that are shown, the
@@ -1018,18 +1034,30 @@ impl State {
     /// Deselect Files rows that are no longer shown, and re-read the details
     /// of the lead (or if it's gone, of the first row left) and the totals.
     fn refresh_selection(&mut self) {
-        let mut paths = std::mem::take(&mut self.selection.paths);
-        if !paths.is_empty() {
-            let shown: HashSet<&Path> = self.shown_files().into_iter().collect();
-            paths.retain(|p| shown.contains(p.as_path()));
+        if self.selection.paths.is_empty() {
+            self.set_lead(None);
+
+            return;
         }
-        self.selection.paths = paths;
+
+        let mut paths = std::mem::take(&mut self.selection.paths);
+        let shown = self.shown_files();
+        if paths.len() == 1 {
+            paths.retain(|p| shown.contains(&p.as_path()));
+        } else {
+            let visible: HashSet<&Path> = shown.iter().copied().collect();
+            paths.retain(|p| visible.contains(p.as_path()));
+        }
+
         let lead = self
             .selected_file
             .as_ref()
-            .map(|d| d.path.clone())
-            .filter(|p| self.selection.paths.contains(p))
-            .or_else(|| self.selected_paths().into_iter().next());
+            .map(|d| d.path.as_path())
+            .filter(|p| paths.contains(*p))
+            .or_else(|| shown.into_iter().find(|p| paths.contains(*p)))
+            .map(Path::to_path_buf);
+
+        self.selection.paths = paths;
         self.set_lead(lead.as_deref());
     }
 
@@ -3297,14 +3325,20 @@ fn wsl_cd_line(here: &Here, typed: &str, line: String) -> Option<String> {
     Some(line)
 }
 
-/// `dir`'s git branch. In WSL, read from the repo's files: Windows' git
-/// won't work in a repo a Linux user owns.
+/// Let Git handle explicit overrides and nonstandard refs outside WSL.
 fn tab_branch(dir: &Path) -> Option<String> {
-    if wsl::split(dir).is_some() {
-        crate::project::head_branch(dir)
-    } else {
-        current_branch(dir)
+    let local = wsl::split(dir).is_none();
+    if local && env::var_os("GIT_DIR").is_some() {
+        return current_branch(dir);
     }
+
+    let branch = crate::project::head_branch(dir)?;
+    if local && branch == ".invalid" {
+        // Reftable repositories have a placeholder HEAD.
+        return current_branch(dir);
+    }
+
+    Some(branch)
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -3328,9 +3362,14 @@ impl eframe::App for State {
         ui::draw(self, ui);
     }
 
-    /// For Files rows dragged out of the window on Wayland (see
-    /// [crate::drag_out]).
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // A minimized window may get no UI pass to stop the watcher.
+        if raw_input.viewport_id == egui::ViewportId::ROOT
+            && raw_input.viewport().minimized == Some(true)
+        {
+            self.dir_watch.watch(None, ctx);
+        }
+
         drag_out::raw_input_hook(self.main_window, ctx, raw_input);
     }
 

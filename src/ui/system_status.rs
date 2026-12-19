@@ -91,15 +91,18 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
     panel_header(ui, "System status", &mut state.ui.panel_vis.system_status);
     ui.add_space(SECTION_SPACING);
 
-    if !state.ui.panel_vis.system_status {
+    if !state.ui.panel_vis.system_status || ui.input(|i| i.viewport().minimized == Some(true)) {
         return;
     }
 
     let monitor = &mut state.ui.system_status;
-    let context = ui.ctx().clone();
-    monitor.update(move || context.request_repaint());
+    let mut delay = monitor.next_update();
+    if delay.is_none_or(|wait| wait.is_zero()) {
+        monitor.update(repaint(ui.ctx()));
+        delay = monitor.next_update();
+    }
 
-    if let Some(delay) = monitor.next_update() {
+    if let Some(delay) = delay {
         ui.ctx().request_repaint_after(delay);
     }
 
@@ -667,9 +670,12 @@ fn rust_targets(
 
     // Results for roots since removed don't count.
     let total = |found: &Vec<RootTargets>| {
-        let current: Vec<_> = found.iter().filter(|f| roots.contains(&f.root)).collect();
-        let size = current.iter().map(|f| f.size).sum();
-        let count: usize = current.iter().map(|f| f.targets.len()).sum();
+        let (size, count) = found
+            .iter()
+            .filter(|f| roots.contains(&f.root))
+            .fold((0, 0), |(size, count), f| {
+                (size + f.size, count + f.targets.len())
+            });
         let noun = if count == 1 { "folder" } else { "folders" };
 
         format!("{} · {count} {noun}", short_bytes(size))
@@ -759,9 +765,9 @@ fn rust_targets(
     ui.horizontal(|ui| {
         ui.add_space(ui.spacing().indent);
 
-        let candidates: Vec<&PathBuf> = bookmarks.iter().filter(|b| !roots.contains(b)).collect();
+        let mut candidates = bookmarks.iter().filter(|b| !roots.contains(b)).peekable();
 
-        ui.add_enabled_ui(!candidates.is_empty(), |ui| {
+        ui.add_enabled_ui(candidates.peek().is_some(), |ui| {
             ui.menu_button("Add root from bookmarks", |ui| {
                 for bookmark in candidates {
                     if ui.button(path_job(ui, bookmark, home)).clicked() {

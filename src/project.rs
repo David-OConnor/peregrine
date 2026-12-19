@@ -49,7 +49,7 @@ impl Project {
 /// it's there, locally or on a remote (which `git switch` makes a tracking
 /// branch of), else create it. Names are kept to characters that need no
 /// quoting, since the line goes to the system shell.
-pub fn git_branch(dir: &Path, name: &str) -> Result<String, String> {
+pub fn git_branch(dir: &Path, name: &str, known: &[String]) -> Result<String, String> {
     let name = name.trim();
     let safe = name
         .chars()
@@ -59,6 +59,11 @@ pub fn git_branch(dir: &Path, name: &str) -> Result<String, String> {
             "branch: `{name}` isn't a branch name this button takes \
              (letters, digits and . _ / - +, not starting with -)"
         ));
+    }
+
+    // Only probe an unknown name before deciding to create it.
+    if known.binary_search_by(|b| b.as_str().cmp(name)).is_ok() {
+        return Ok(format!("git switch {name}"));
     }
 
     let git = |args: &[&str]| {
@@ -278,17 +283,27 @@ pub fn web_url(url: &str) -> Option<String> {
     })
 }
 
-/// The branch checked out in the repo `dir` is in, read from its files:
-/// `HEAD` when detached, as `git rev-parse --abbrev-ref HEAD` gives it.
+/// Current branch, or `HEAD` when detached.
 pub fn head_branch(dir: &Path) -> Option<String> {
-    let repo = GitDirs::find(dir)?;
-    let head = fs::read_to_string(repo.git.join("HEAD")).ok()?;
-    let branch = head
-        .trim()
-        .strip_prefix("ref: refs/heads/")
-        .unwrap_or("HEAD");
+    let git = match GitDirs::find(dir) {
+        Some(repo) => repo.git,
+        // Bare repository.
+        None => dir
+            .ancestors()
+            .find(|d| {
+                d.join("HEAD").is_file() && d.join("objects").is_dir() && d.join("refs").is_dir()
+            })?
+            .to_path_buf(),
+    };
 
-    Some(branch.to_owned())
+    let head = fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(name) = head.strip_prefix("ref: refs/heads/") {
+        return (!name.is_empty()).then(|| name.to_owned());
+    }
+
+    (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| "HEAD".to_owned())
 }
 
 /// Where a repo keeps its files.

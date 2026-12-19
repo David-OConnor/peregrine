@@ -115,6 +115,8 @@ pub struct Output {
     pub offsets: Vec<f32>,
     pub metrics: Option<Metrics>,
     pub first_measured: Option<u64>,
+    pub measured_revision: Option<u64>,
+    pub follow_tail: bool,
     pub selection: Option<Selection>,
     pub dragging: bool,
     pub truncated: bool,
@@ -132,6 +134,8 @@ impl Default for Output {
             offsets: Vec::new(),
             metrics: None,
             first_measured: None,
+            measured_revision: None,
+            follow_tail: true,
             selection: None,
             dragging: false,
             truncated: false,
@@ -163,6 +167,8 @@ impl Output {
         self.bytes = 0;
         self.metrics = None;
         self.first_measured = None;
+        self.measured_revision = None;
+        self.follow_tail = true;
         self.selection = None;
         self.dragging = false;
         self.truncated = false;

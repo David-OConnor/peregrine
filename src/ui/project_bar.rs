@@ -221,7 +221,7 @@ fn groups(state: &mut State, ui: &mut Ui) {
                     ui.add(Button::selectable(true, name.as_str()))
                         .on_hover_text("The current branch");
                 } else if cmd_button(ui, idle, name.as_str(), &format!("git switch {name}")) {
-                    line = Some(project::git_branch(&dir, name));
+                    line = Some(project::git_branch(&dir, name, names));
                 }
             }
             if !shown.is_empty() {
@@ -248,7 +248,7 @@ fn groups(state: &mut State, ui: &mut Ui) {
                 .clicked();
 
             if idle && typed && (clicked || entered) {
-                let result = project::git_branch(&dir, input);
+                let result = project::git_branch(&dir, input, names);
                 if result.is_ok() {
                     input.clear();
                 }

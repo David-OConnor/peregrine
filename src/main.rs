@@ -230,14 +230,8 @@ pub fn run_command(state: &mut State, input: &str, ctx: &egui::Context) {
         );
     }
 
+    // Navigation refreshes immediately, background commands on completion.
     handle_cmd(state, cmd, input, args, ctx);
-
-    // After every command, re-detect the branch: cwd may have moved (cd),
-    // or the command may have switched branches (`git checkout`). Refresh
-    // the file-browser listing too — a passthrough command may have
-    // created or removed files in the cwd.
-    state.refresh_branch();
-    state.refresh_browser_files();
 }
 
 fn main() {

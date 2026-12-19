@@ -1020,55 +1020,56 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
         )
     };
 
-    // Scrolls the lead into view when the selection just moved, and takes
-    // what an entry's `resp` was clicked, dragged or dropped on for.
-    let mut respond = |ui: &Ui, resp: &Response, f: &BrowserFile| {
-        let is_lead = lead == Some(f.path.as_path());
-        if is_lead && search_changed {
-            resp.scroll_to_me(Some(Align::TOP));
-        } else if is_lead && arrow_moved {
-            resp.scroll_to_me(None);
-        }
-
-        let row_file = RowFile {
-            path: &f.path,
-            is_folder: f.is_folder,
-            tab_distro: tab_distro.as_deref(),
-            renamable: true,
-            global: false,
-            listed: &listed,
-            bookmarks: &state.dir_bookmarks,
-        };
-        if let Some(a) = row_action(ui, resp, row_file) {
-            action = Some(a);
-        }
+    let items = &state.ui.browser_files_filter;
+    let position = |path: &Path| {
+        items
+            .iter()
+            .position(|&i| state.browser_files[i].path == path)
     };
 
-    let measure = RowMeasure::new(ui);
-    let name_len = state.file_name_len;
+    let reveal = if search_changed || arrow_moved {
+        lead.and_then(position)
+    } else {
+        None
+    };
+    let editing = state
+        .ui
+        .rename
+        .as_ref()
+        .filter(|r| !r.in_details)
+        .and_then(|r| position(&r.path));
 
     let columns = ScrollArea::vertical()
         .id_salt("file_browser_scroll")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show_viewport(ui, |ui, viewport| {
             // Under the rows, so it only gets clicks between and below them.
             background = background_action(ui, true);
             drag_autoscroll(ui);
 
-            if state.ui.browser_files_filter.is_empty() && !state.ui.files_search.is_empty() {
-                ui.label(RichText::new("No matches.").italics().weak());
+            if items.is_empty() {
+                if !state.ui.files_search.is_empty() {
+                    ui.label(RichText::new("No matches.").italics().weak());
+                }
+
+                return 1;
             }
 
-            let items = &state.ui.browser_files_filter;
-            if state.ui.files_view == FilesView::LargeIcons {
-                let grid = IconGrid::new(ui);
-                let tile = |ui: &mut Ui, i: usize| {
-                    let Some(f) = state.browser_files.get(i) else {
-                        return;
-                    };
+            let layout = FileLayout::new(ui, state.ui.files_view, items.len(), state.file_name_len);
+            if let Some(n) = reveal {
+                ui.scroll_to_rect(layout.cell(n), search_changed.then_some(Align::TOP));
+            }
 
-                    let entry = look(f);
-                    let rename = row_rename(&mut state.ui.rename, &f.path);
+            for n in layout.visible(viewport, editing) {
+                let f = &state.browser_files[items[n]];
+                let id = ui.id().with(&f.path);
+                let mut child =
+                    ui.new_child(egui::UiBuilder::new().id(id).max_rect(layout.cell(n)));
+                let ui = &mut child;
+
+                let entry = look(f);
+                let rename = row_rename(&mut state.ui.rename, &f.path);
+                let resp = if let Some(grid) = &layout.icons {
                     let sense = if rename.is_some() {
                         Sense::hover()
                     } else {
@@ -1080,10 +1081,9 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
 
                     if let Some(r) = rename {
                         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(name_rect));
-                        if let Some(apply) = bare_rename_box(&mut ui, r, f.is_folder) {
-                            rename_done = Some(apply);
-                        }
-                        return;
+                        rename_done = bare_rename_box(&mut ui, r, f.is_folder);
+
+                        continue;
                     }
 
                     resp.widget_info(|| {
@@ -1094,41 +1094,44 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
                             &f.disp_name,
                         )
                     });
-                    // The full name, when it's cut short.
-                    let resp = if elided {
+
+                    if elided {
                         resp.on_hover_text(&f.disp_name)
                     } else {
                         resp
-                    };
-                    respond(ui, &resp, f);
+                    }
+                } else {
+                    if let Some(r) = rename {
+                        rename_done = rename_box(ui, r, f.is_folder);
+
+                        continue;
+                    }
+
+                    entry_row(
+                        ui,
+                        &layout.measure,
+                        f,
+                        &f.disp_name,
+                        &entry,
+                        state.file_name_len,
+                    )
                 };
 
-                return grid.show(ui, items, tile);
+                let row_file = RowFile {
+                    path: &f.path,
+                    is_folder: f.is_folder,
+                    tab_distro: tab_distro.as_deref(),
+                    renamable: true,
+                    global: false,
+                    listed: &listed,
+                    bookmarks: &state.dir_bookmarks,
+                };
+                if let Some(a) = row_action(ui, &resp, row_file) {
+                    action = Some(a);
+                }
             }
 
-            // Rows butt up against each other, like a file manager's list.
-            ui.spacing_mut().item_spacing.y = 0.0;
-
-            let row = |ui: &mut Ui, i: usize| {
-                let Some(f) = state.browser_files.get(i) else {
-                    return;
-                };
-
-                if let Some(r) = row_rename(&mut state.ui.rename, &f.path) {
-                    if let Some(apply) = rename_box(ui, r, f.is_folder) {
-                        rename_done = Some(apply);
-                    }
-                    return;
-                }
-
-                let resp = entry_row(ui, &measure, f, &f.disp_name, &look(f), name_len);
-                respond(ui, &resp, f);
-            };
-
-            // As many columns as fit a name of the set length each, filled
-            // down like `ls`, so the folders stay together at the top left.
-            let min_width = name_len as f32 * measure.char_width + measure.extra;
-            ui::list_columns(ui, items, min_width, row)
+            layout.columns
         })
         .inner;
     state.ui.files_columns = columns;
@@ -1138,7 +1141,101 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
         Some(false) => state.ui.rename = None,
         None => {}
     }
+
     apply_row_action(state, ui, action.or(background));
+}
+
+/// Fixed-size cells. Icons fill across, compact lists fill down.
+struct FileLayout {
+    icons: Option<IconGrid>,
+    measure: RowMeasure,
+    origin: Pos2,
+    size: Vec2,
+    step: Vec2,
+    columns: usize,
+    rows: usize,
+    len: usize,
+}
+
+impl FileLayout {
+    fn new(ui: &mut Ui, view: FilesView, len: usize, name_len: usize) -> Self {
+        let measure = RowMeasure::new(ui);
+        let icons = (view == FilesView::LargeIcons).then(|| IconGrid::new(ui));
+        let (columns, size) = if let Some(grid) = &icons {
+            ui.spacing_mut().item_spacing = Vec2::splat(2.);
+
+            (ui::list_column_count(ui, grid.tile.x), grid.tile)
+        } else {
+            ui.spacing_mut().item_spacing.y = 0.;
+            let min_width = name_len as f32 * measure.char_width + measure.extra;
+            let columns = ui::list_column_count(ui, min_width);
+            let spacing = ui.spacing();
+            let width = (ui.available_width() - spacing.item_spacing.x * (columns - 1) as f32)
+                / columns as f32;
+            let height = measure
+                .icon_slot
+                .y
+                .max(ui.text_style_height(&TextStyle::Monospace))
+                + 2. * spacing.button_padding.y;
+
+            (
+                columns,
+                egui::vec2(width, height.max(spacing.interact_size.y)),
+            )
+        };
+
+        let rows = len.div_ceil(columns);
+        let origin = ui.max_rect().min;
+        let step = size + ui.spacing().item_spacing;
+        ui.set_min_height(rows as f32 * step.y - ui.spacing().item_spacing.y);
+
+        Self {
+            icons,
+            measure,
+            origin,
+            size,
+            step,
+            columns,
+            rows,
+            len,
+        }
+    }
+
+    fn column_row(&self, n: usize) -> (usize, usize) {
+        if self.icons.is_some() {
+            (n % self.columns, n / self.columns)
+        } else {
+            (n / self.rows, n % self.rows)
+        }
+    }
+
+    fn cell(&self, n: usize) -> Rect {
+        let (col, row) = self.column_row(n);
+        let pos = self.origin + egui::vec2(col as f32 * self.step.x, row as f32 * self.step.y);
+
+        Rect::from_min_size(pos, self.size)
+    }
+
+    fn visible(&self, viewport: Rect, editing: Option<usize>) -> impl Iterator<Item = usize> {
+        let first = (viewport.min.y / self.step.y).floor() as usize;
+        let end = (viewport.max.y / self.step.y).ceil() as usize + 1;
+        let rows = first.saturating_sub(1)..end.min(self.rows);
+
+        // Keep the rename box focused even when scrolled out of view.
+        let extra = editing.filter(|&n| !rows.contains(&self.column_row(n).1));
+
+        rows.flat_map(move |row| {
+            (0..self.columns).map(move |col| {
+                if self.icons.is_some() {
+                    row * self.columns + col
+                } else {
+                    col * self.rows + row
+                }
+            })
+        })
+        .filter(|&n| n < self.len)
+        .chain(extra)
+    }
 }
 
 /// How a Files entry is drawn, in either view, or the tree.
@@ -1304,23 +1401,6 @@ impl IconGrid {
             tile,
             font,
         }
-    }
-
-    /// Lay `items` out in rows of tiles, filled across as Explorer's are,
-    /// drawing each with `tile`. Returns how many fit across.
-    fn show(&self, ui: &mut Ui, items: &[usize], mut tile: impl FnMut(&mut Ui, usize)) -> usize {
-        ui.spacing_mut().item_spacing = egui::vec2(2., 2.);
-        let columns = ui::list_column_count(ui, self.tile.x);
-
-        for row in items.chunks(columns) {
-            ui.horizontal(|ui| {
-                for &i in row {
-                    tile(ui, i);
-                }
-            });
-        }
-
-        columns
     }
 
     /// Paint `f`'s tile in `rect`: its highlight, icon, and `with_name`, its
