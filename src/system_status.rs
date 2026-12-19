@@ -1,6 +1,7 @@
 //! On-demand system snapshots. No work runs until the pane opens.
 
 use std::{
+    collections::HashMap,
     mem,
     sync::{Arc, mpsc},
     thread,
@@ -120,12 +121,55 @@ impl Recents {
         self.half_hour.add(usage);
     }
 
+    /// Adds `percent` busy over `seconds`, as though of one CPU, so it
+    /// averages to that percent.
+    fn add_percent(&mut self, percent: f32, seconds: f64) {
+        self.add(Usage {
+            seconds,
+            cpu_seconds: seconds * f64::from(percent) / 100.,
+            ..Default::default()
+        });
+    }
+
     fn averages(&self, figure: impl Fn(&Usage) -> Option<f32>) -> Averages {
         Averages {
             minute: figure(&self.minute.total()),
             half_hour: figure(&self.half_hour.total()),
         }
     }
+}
+
+/// One logical processor's use, in percent.
+#[derive(Clone, Copy, Debug)]
+pub struct Core {
+    /// Its number, from 0.
+    pub id: usize,
+    /// Since the last sample. None after a gap.
+    pub now: Option<f32>,
+    pub averages: Averages,
+}
+
+impl Core {
+    pub fn usage(&self, period: CorePeriod) -> Option<f32> {
+        match period {
+            CorePeriod::Now => self.now,
+            CorePeriod::Minute => self.averages.minute,
+            CorePeriod::HalfHour => self.averages.half_hour,
+        }
+    }
+}
+
+/// Which figure the per-core readout shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CorePeriod {
+    #[default]
+    Now,
+    Minute,
+    HalfHour,
+}
+
+impl CorePeriod {
+    pub const ALL: [Self; 3] = [Self::Now, Self::Minute, Self::HalfHour];
 }
 
 #[derive(Debug)]
@@ -135,9 +179,8 @@ pub struct Snapshot {
     /// Percent, as [Self::cpu_usage].
     pub cpu_averages: Averages,
     pub cpu_available: bool,
-    /// Each logical processor's percent since the last sample, by its number
-    /// from 0. Empty until two samples, or where it can't be read.
-    pub core_usage: Vec<(usize, f32)>,
+    /// By number. Empty until two samples, or where it can't be read.
+    pub cores: Vec<Core>,
     pub memory: Option<Memory>,
     /// Bytes used.
     pub memory_averages: Averages,
@@ -160,6 +203,7 @@ pub struct Monitor {
     pub rust_targets: space::RustTargets,
     pub cpu_processes: processes::Table,
     pub memory_processes: processes::Table,
+    pub core_period: CorePeriod,
     worker: Option<Worker>,
     pending: bool,
     /// A clear of stopped programs not yet sent to the sampler.
@@ -267,6 +311,8 @@ struct Sampler {
     cpu: Option<(CpuTimes, Instant)>,
     cores: Option<(CoreTimes, Instant)>,
     cpu_recent: Recents,
+    /// By processor number.
+    core_recent: HashMap<usize, Recents>,
     memory_at: Option<Instant>,
     memory_recent: Recents,
     process_reader: platform::ProcessReader,
@@ -304,31 +350,41 @@ impl Sampler {
         });
         self.cpu = current.map(|times| (times, now));
 
-        let cores = platform::core_times();
-        let core_usage = self
+        let current_cores = platform::core_times();
+        let previous_cores = self
             .cores
-            .as_ref()
-            .filter(|(_, at)| recording_seconds(*at, now).is_some())
-            .map_or_else(Vec::new, |(previous, _)| {
-                cores
-                    .iter()
-                    .filter_map(|&(id, current)| {
-                        // By number, as processors can go offline in between.
-                        let i = previous.binary_search_by_key(&id, |&(id, _)| id).ok()?;
+            .take()
+            .and_then(|(previous, at)| Some((previous, recording_seconds(at, now)?)));
+        let mut cores = Vec::with_capacity(current_cores.len());
 
-                        Some((id, current.usage_since(previous[i].1)?))
-                    })
-                    .collect()
+        for &(id, current) in &current_cores {
+            let usage = previous_cores.as_ref().and_then(|(previous, seconds)| {
+                // By number, as processors can go offline in between.
+                let i = previous.binary_search_by_key(&id, |&(id, _)| id).ok()?;
+
+                Some((current.usage_since(previous[i].1)?, *seconds))
             });
-        self.cores = (!cores.is_empty()).then_some((cores, now));
+            let recent = self.core_recent.entry(id).or_default();
+
+            if let Some((usage, seconds)) = usage {
+                recent.add_percent(usage, seconds);
+            }
+
+            let averages = recent.averages(|usage| usage.cpu_percent(1));
+
+            if usage.is_some() || averages.minute.is_some() {
+                cores.push(Core {
+                    id,
+                    now: usage.map(|(usage, _)| usage),
+                    averages,
+                });
+            }
+        }
+
+        self.cores = (!current_cores.is_empty()).then_some((current_cores, now));
 
         if let Some((usage, seconds)) = cpu {
-            // As though of one CPU, so it averages to the meter's percent.
-            self.cpu_recent.add(Usage {
-                seconds,
-                cpu_seconds: seconds * f64::from(usage) / 100.,
-                ..Default::default()
-            });
+            self.cpu_recent.add_percent(usage, seconds);
         }
 
         let memory = platform::memory();
@@ -366,7 +422,7 @@ impl Sampler {
             cpu_usage: cpu.map(|(usage, _)| usage),
             cpu_averages: self.cpu_recent.averages(|usage| usage.cpu_percent(1)),
             cpu_available: current.is_some(),
-            core_usage,
+            cores,
             memory,
             memory_averages: self.memory_recent.averages(Usage::memory),
             processes,

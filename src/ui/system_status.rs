@@ -8,8 +8,9 @@ use std::{
 };
 
 use egui::{
-    Align, Button, CollapsingHeader, Context, Label, Layout, ProgressBar, Response, RichText,
-    ScrollArea, Sense, TextFormat, TextStyle, Ui, text::LayoutJob,
+    Align, Button, CollapsingHeader, Color32, Context, FontSelection, Label, Layout, ProgressBar,
+    Response, Rgba, RichText, ScrollArea, Sense, TextFormat, TextStyle, Ui, WidgetText,
+    text::LayoutJob,
 };
 use egui_extras::{Column, TableBuilder};
 
@@ -17,7 +18,7 @@ use super::{chars_width, panel_header, path_job, search};
 use crate::{
     state::State,
     system_status::{
-        self as status, Averages, PROCESS_MEMORY, ProcessId, Snapshot,
+        self as status, Averages, Core, CorePeriod, PROCESS_MEMORY, ProcessId, Snapshot,
         processes::{Figures, Period, Processes, Row, Sort, Table},
         space::{self, RootTargets, RustTargets, Scan, SteamLibrary},
     },
@@ -30,12 +31,38 @@ const SECTION_SPACING: f32 = 10.; // 2x of these plus a horizontal line
 /// The most a Processes list takes before it scrolls.
 const PROCESS_LIST_MAX_HEIGHT: f32 = 280.;
 
+/// Between a colored tile's edge and its figure.
+const TILE_PADDING: f32 = 4.;
+
+/// Matplotlib's viridis, at 17 even stops from 0 to 1.
+const VIRIDIS: [Color32; 17] = [
+    Color32::from_rgb(0x44, 0x01, 0x54),
+    Color32::from_rgb(0x48, 0x18, 0x6a),
+    Color32::from_rgb(0x47, 0x2d, 0x7b),
+    Color32::from_rgb(0x42, 0x40, 0x86),
+    Color32::from_rgb(0x3b, 0x52, 0x8b),
+    Color32::from_rgb(0x33, 0x63, 0x8d),
+    Color32::from_rgb(0x2c, 0x72, 0x8e),
+    Color32::from_rgb(0x26, 0x82, 0x8e),
+    Color32::from_rgb(0x21, 0x91, 0x8c),
+    Color32::from_rgb(0x1f, 0xa0, 0x88),
+    Color32::from_rgb(0x28, 0xae, 0x80),
+    Color32::from_rgb(0x3f, 0xbc, 0x73),
+    Color32::from_rgb(0x5e, 0xc9, 0x62),
+    Color32::from_rgb(0x84, 0xd4, 0x4b),
+    Color32::from_rgb(0xad, 0xdc, 0x30),
+    Color32::from_rgb(0xd8, 0xe2, 0x19),
+    Color32::from_rgb(0xfd, 0xe7, 0x25),
+];
+
 /// What sets the CPU and Memory Processes lists apart.
 pub(super) struct Measure {
     id: &'static str,
     figures: fn(&Row) -> &Figures,
     pub(super) text: fn(f32) -> String,
     pub(super) now_hint: &'static str,
+    /// Its figures are percents, colored by [viridis].
+    percent: bool,
 }
 
 pub(super) const CPU: Measure = Measure {
@@ -43,6 +70,7 @@ pub(super) const CPU: Measure = Measure {
     figures: |row| &row.cpu,
     text: |percent| format!("{percent:.1}%"),
     now_hint: "Share of the whole machine's CPU, since the last reading",
+    percent: true,
 };
 
 pub(super) const MEMORY: Measure = Measure {
@@ -50,6 +78,7 @@ pub(super) const MEMORY: Measure = Measure {
     figures: |row| &row.memory,
     text: |bytes| short_bytes(bytes as u64),
     now_hint: PROCESS_MEMORY,
+    percent: false,
 };
 
 fn section_separator(ui: &mut Ui) {
@@ -106,6 +135,7 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
                 snapshot,
                 &mut monitor.cpu_processes,
                 &mut monitor.memory_processes,
+                &mut monitor.core_period,
                 ui,
             );
 
@@ -139,6 +169,7 @@ fn contents(
     snapshot: &Snapshot,
     cpu_table: &mut Table,
     memory_table: &mut Table,
+    core_period: &mut CorePeriod,
     ui: &mut Ui,
 ) -> bool {
     let hardware = &snapshot.hardware;
@@ -163,7 +194,7 @@ fn contents(
             .on_hover_text("Highest detected SIMD tier available to this process");
 
         if let Some(usage) = snapshot.cpu_usage {
-            meter(ui, usage / 100., format!("{usage:.0}%"));
+            percent_meter(ui, usage / 100., "");
         } else if snapshot.cpu_available {
             ui.weak("CPU usage: waiting for two samples");
         } else {
@@ -171,9 +202,9 @@ fn contents(
         }
 
         average_meters(ui, snapshot.cpu_averages, |percent| {
-            (percent / 100., format!("{percent:.0}%"))
+            (percent / 100., String::new())
         });
-        core_usage(ui, &snapshot.core_usage);
+        core_usage(ui, &snapshot.cores, core_period);
 
         cpu_cleared = process_list(ui, cpu_table, snapshot, &CPU);
     }
@@ -193,17 +224,16 @@ fn contents(
             let used = |used: u64| {
                 let fraction = ratio(used, memory.total);
                 let text = format!(
-                    "{} / {} used · {:.0}%",
+                    "{} / {} used · ",
                     short_bytes(used),
                     short_bytes(memory.total),
-                    fraction * 100.
                 );
 
                 (fraction, text)
             };
 
             let (fraction, text) = used(memory.total.saturating_sub(memory.available));
-            meter(ui, fraction, text);
+            percent_meter(ui, fraction, &text);
             average_meters(ui, snapshot.memory_averages, |bytes| used(bytes as u64));
             ui.label(format!("{} available", bytes(memory.available)));
         } else {
@@ -423,11 +453,32 @@ fn process_rows(
                     });
                 });
 
-                for value in (measure.figures)(process) {
-                    let value = value.map_or_else(|| "—".to_owned(), measure.text);
+                for figure in (measure.figures)(process) {
+                    let value = figure.map_or_else(|| "—".to_owned(), measure.text);
 
                     row.col(|ui| {
-                        ui.label(text(&value));
+                        if !measure.percent {
+                            ui.label(text(&value));
+                            return;
+                        }
+
+                        // Inset from the tile's edge.
+                        ui.add_space(TILE_PADDING);
+
+                        let Some(percent) = figure else {
+                            ui.label(text(&value));
+                            return;
+                        };
+
+                        let mut fill = viridis(percent / 100.);
+
+                        // Faded, as weak text, for a program not running.
+                        if process.instances == 0 {
+                            fill = ui.visuals().panel_fill.lerp_to_gamma(fill, 0.4);
+                        }
+
+                        ui.painter().rect_filled(ui.max_rect(), 0., fill);
+                        ui.label(RichText::new(value).color(text_on(fill)));
                     });
                 }
 
@@ -761,7 +812,7 @@ fn target_list(ui: &mut Ui, found: &RootTargets) {
     }
 }
 
-fn meter(ui: &mut Ui, fraction: f32, text: String) -> Response {
+fn meter(ui: &mut Ui, fraction: f32, text: impl Into<WidgetText>) -> Response {
     let bar = ProgressBar::new(fraction.clamp(0., 1.))
         .text(text)
         .animate(false);
@@ -775,8 +826,24 @@ fn meter(ui: &mut Ui, fraction: f32, text: String) -> Response {
     ui.add(bar)
 }
 
-/// Meters for `averages`, below its "now" one. `figure` gives the fraction and
-/// text for an average.
+/// A [meter] whose text is `prefix`, then `fraction` as a percent, colored by
+/// [viridis].
+fn percent_meter(ui: &mut Ui, fraction: f32, prefix: &str) -> Response {
+    let percent = fraction * 100.;
+    let font = FontSelection::Style(TextStyle::Button);
+    let valign = ui.text_valign();
+
+    let mut job = LayoutJob::default();
+    RichText::new(prefix).append_to(&mut job, ui.style(), font.clone(), valign);
+    RichText::new(format!("{percent:.0}%"))
+        .color(viridis_text(fraction, ui.visuals().dark_mode))
+        .append_to(&mut job, ui.style(), font, valign);
+
+    meter(ui, fraction, job)
+}
+
+/// Meters for `averages`, below its "now" one. `figure` gives the fraction for
+/// an average, and the text before its percent.
 fn average_meters(ui: &mut Ui, averages: Averages, figure: impl Fn(f32) -> (f32, String)) {
     for (average, label, hint) in [
         (
@@ -795,50 +862,124 @@ fn average_meters(ui: &mut Ui, averages: Averages, figure: impl Fn(f32) -> (f32,
         };
 
         let (fraction, text) = figure(average);
-        meter(ui, fraction, format!("{label} avg · {text}")).on_hover_text(hint);
+        percent_meter(ui, fraction, &format!("{label} avg · {text}")).on_hover_text(hint);
     }
 }
 
-/// Each logical processor's use since the last reading, as many to a line as
-/// fit. Monospaced and padded alike, so they hold still as the figures change.
-fn core_usage(ui: &mut Ui, cores: &[(usize, f32)]) {
-    let Some(&(last, _)) = cores.last() else {
+/// A per-core period's button label and hint.
+fn core_period_text(period: CorePeriod) -> (&'static str, &'static str) {
+    match period {
+        CorePeriod::Now => ("Now", "Use since the last reading"),
+        CorePeriod::Minute => ("1m avg", "Average over the last minute this panel was open"),
+        CorePeriod::HalfHour => (
+            "30m avg",
+            "Average over the last 30 minutes this panel was open",
+        ),
+    }
+}
+
+/// Each logical processor's use over `period`, as many to a line as fit, below
+/// buttons that pick it. Monospaced and padded alike, so they hold still as the
+/// figures change.
+fn core_usage(ui: &mut Ui, cores: &[Core], period: &mut CorePeriod) {
+    let Some(last) = cores.last() else {
         return;
     };
 
-    let name_width = format!("C{}:", last + 1).len();
+    ui.horizontal(|ui| {
+        for choice in CorePeriod::ALL {
+            let (label, hint) = core_period_text(choice);
+            ui.selectable_value(period, choice, label)
+                .on_hover_text(hint);
+        }
+    });
+
+    let (_, hint) = core_period_text(*period);
+    let name_width = (last.id + 1).to_string().len();
     let font = TextStyle::Monospace.resolve(ui.style());
-    let visuals = ui.visuals();
-    let (label, figure, warn) = (
-        visuals.text_color(),
-        visuals.strong_text_color(),
-        visuals.warn_fg_color,
-    );
+    let label = ui.visuals().text_color();
 
     ui.horizontal_wrapped(|ui| {
         ui.style_mut().interaction.selectable_labels = false;
 
-        for &(id, usage) in cores {
-            let name = format!("C{}:", id + 1);
-            let digits = if usage >= 90. { warn } else { figure };
+        for core in cores {
+            // The figure on a tile of its viridis color, padded so tiles match.
+            let (figure, format) = match core.usage(*period) {
+                Some(usage) => {
+                    let fill = viridis(usage / 100.);
+                    let format = TextFormat {
+                        background: fill,
+                        ..TextFormat::simple(font.clone(), text_on(fill))
+                    };
+
+                    (format!(" {usage:>3.0}% "), format)
+                }
+                None => (
+                    format!(" {:>3}% ", "—"),
+                    TextFormat::simple(font.clone(), label),
+                ),
+            };
+
             let mut job = LayoutJob::default();
             job.append(
-                &format!("{name:<name_width$}"),
+                &format!("{:>name_width$}:", core.id + 1),
                 0.,
                 TextFormat::simple(font.clone(), label),
             );
-            job.append(
-                &format!("{usage:>4.0}"),
-                0.,
-                TextFormat::simple(font.clone(), digits),
-            );
-            job.append("%", 0., TextFormat::simple(font.clone(), label));
+            job.append(&figure, 2., format);
 
             // Kept whole, so a cell never breaks across lines.
-            ui.add(Label::new(job).extend())
-                .on_hover_text("This logical processor's use since the last reading");
+            ui.add(Label::new(job).extend()).on_hover_text(hint);
         }
     });
+}
+
+/// The most a [viridis] color's relative luminance may be on a light theme:
+/// 4.5:1 contrast against white.
+const LIGHT_MAX_LUMINANCE: f32 = 1.05 / 4.5 - 0.05;
+
+/// Relative luminance where black and white text contrast equally with a fill.
+const BLACK_TEXT_MIN_LUMINANCE: f32 = 0.179;
+
+/// `fraction`, from 0 to 1, on the [VIRIDIS] scale reversed: yellow to purple.
+fn viridis(fraction: f32) -> Color32 {
+    let position = (1. - fraction.clamp(0., 1.)) * (VIRIDIS.len() - 1) as f32;
+    let i = (position as usize).min(VIRIDIS.len() - 2);
+
+    VIRIDIS[i].lerp_to_gamma(VIRIDIS[i + 1], position - i as f32)
+}
+
+/// [viridis], for text. On a light theme, its bright end is darkened to stay
+/// readable.
+fn viridis_text(fraction: f32, dark_mode: bool) -> Color32 {
+    let color = viridis(fraction);
+    let luminance = luminance(color);
+
+    if dark_mode || luminance <= LIGHT_MAX_LUMINANCE {
+        return color;
+    }
+
+    // Scaled in linear light, which keeps its hue.
+    let linear = Rgba::from(color);
+    let scale = LIGHT_MAX_LUMINANCE / luminance;
+
+    Rgba::from_rgb(linear.r() * scale, linear.g() * scale, linear.b() * scale).into()
+}
+
+/// Relative luminance, as WCAG defines it.
+fn luminance(color: Color32) -> f32 {
+    let linear = Rgba::from(color);
+
+    0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
+}
+
+/// Black or white, whichever reads better on `fill`.
+fn text_on(fill: Color32) -> Color32 {
+    if luminance(fill) > BLACK_TEXT_MIN_LUMINANCE {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
 }
 
 fn ratio(used: u64, total: u64) -> f32 {
