@@ -96,6 +96,7 @@ pub struct StateUi {
     pub scratchpad: ui::scratchpad::Scratchpad,
     pub system_status: crate::system_status::Monitor,
     pub applications: ui::applications::Panel,
+    pub git: ui::git::Panel,
     pub search_panel: ui::global_search::Panel,
 
     /// Search text for each sidebar panel. Empty = "show everything". Updated
@@ -314,6 +315,7 @@ impl Default for StateUi {
             scratchpad: Default::default(),
             system_status: Default::default(),
             applications: Default::default(),
+            git: Default::default(),
             search_panel: Default::default(),
             bookmarks_search: String::new(),
             recent_dirs_search: String::new(),
@@ -461,8 +463,7 @@ pub struct State {
     /// Paths we've execute commands from. Works in a similar way to bookmarks.
     pub recent_dirs: Vec<RecentDir>,
     pub remote_terminals: Vec<RemoteTerminal>,
-    /// Roots of repos cloned by full URL (written by the CLI's `clone` alias).
-    /// The GUI doesn't use these; it round-trips them so saving doesn't drop them.
+    /// Git clone roots in search order, shared with the CLI.
     pub clone_roots: Vec<String>,
     /// Folders the System status pane scans for cargo target folders. Persisted.
     pub rust_target_roots: Vec<PathBuf>,
@@ -1590,6 +1591,7 @@ impl State {
 
     /// Rebuild what's derived from the lists shared with the CLI.
     fn refresh_shared(&mut self) {
+        self.clear_input_hint();
         self.refresh_all_filters();
         self.refresh_cmd_colors();
     }
@@ -2289,6 +2291,11 @@ impl State {
         caret
     }
 
+    pub fn clear_input_hint(&mut self) {
+        self.ui.hint_cache = Default::default();
+        self.ui.wsl_hint = None;
+    }
+
     /// The greyed suggestion for the active input row (see
     /// [shell::input_hint]), as the CLI shows it; →, End and Ctrl+E accept
     /// it.
@@ -2659,7 +2666,7 @@ impl State {
 
         // A Windows venv's python is no use in WSL.
         let local = self.here().is_none().then_some(dir);
-        let line = shell::commands::expand_input(line, None, local).line;
+        let line = shell::commands::expand_input(line, &self.clone_roots, local).line;
         let shown = crate::render_with_tilde(dir, self.tab_home().as_deref());
         self.push_out(format!("{shown}> {line}"), OutType::Prompt);
         self.start_running(&line, dir, None, &ctx);
@@ -2842,12 +2849,12 @@ impl State {
                 continue;
             }
 
-            // A successful clone from a full URL saves the URL's root, so later
-            // clones from the same place need only the repo name. Only on
-            // success, so a mistyped URL isn't saved.
-            if success && let Some(root) = cmd.clone_root.clone() {
-                self.clone_roots.retain(|r| *r != root);
-                self.clone_roots.push(root);
+            if success
+                && let Some(root) = cmd.clone_root.take()
+                && shell::record_clone_root(&mut self.clone_roots, root)
+            {
+                self.clear_input_hint();
+
                 if let Err(e) = self.save() {
                     self.push_out_to(
                         i,

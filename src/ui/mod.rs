@@ -20,6 +20,7 @@ pub mod dirs;
 mod file_browser;
 mod file_icons;
 pub mod file_tree;
+pub mod git;
 pub mod global_search;
 mod grid;
 pub mod line_edit;
@@ -789,6 +790,9 @@ fn panel_toggles(state: &mut State, ui: &mut Ui) {
             match pane {
                 panes::Pane::Clipboard => {
                     r.on_hover_text("Toggle clipboard history (Ctrl+Shift+V)");
+                }
+                panes::Pane::Git => {
+                    r.on_hover_text("Manage repository roots for git clone");
                 }
                 panes::Pane::Terminal => {
                     r.on_hover_text("Toggle the terminal (Alt+F12)");

@@ -287,6 +287,7 @@ pub fn deep_search_results(
                         renamable: false,
                         global,
                         listed,
+                        bookmarks,
                     };
                     if let Some(a) = file_browser::row_action(ui, &resp, row) {
                         action = Some(a);

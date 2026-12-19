@@ -77,11 +77,8 @@ pub fn handle_cmd(state: &mut State, cmd: &str, input: &str, args: &str, ctx: &e
             // Everything else runs on the remote, with shorthands (`pull`,
             // `run`, bare-name clones) expanded first.
             _ => {
-                let expanded = commands::expand_input(
-                    input,
-                    state.clone_roots.last().map(String::as_str),
-                    None,
-                );
+                let expanded = commands::expand_input(input, &state.clone_roots, None);
+
                 if expanded.echo {
                     state.push_out(format!("> {}", expanded.line), OutType::Prompt);
                 }
@@ -319,17 +316,15 @@ pub fn handle_cmd(state: &mut State, cmd: &str, input: &str, args: &str, ctx: &e
         _ => {
             let cwd = state.cwd().to_path_buf();
             // A Windows venv's python is no use in WSL.
-            let expanded = commands::expand_input(
-                input,
-                state.clone_roots.last().map(String::as_str),
-                (!wsl).then_some(cwd.as_path()),
-            );
+            let expanded =
+                commands::expand_input(input, &state.clone_roots, (!wsl).then_some(cwd.as_path()));
+
             if expanded.echo {
                 state.push_out(format!("> {}", expanded.line), OutType::Prompt);
             }
 
             // A clone from a full URL saves the URL's root once it succeeds.
-            let root = clone_root(&expanded.line);
+            let root = clone_root(input);
             state.start_running(&expanded.line, &cwd, root, ctx);
         }
     }

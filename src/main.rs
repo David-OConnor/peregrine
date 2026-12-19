@@ -191,12 +191,8 @@ pub fn run_command(state: &mut State, input: &str, ctx: &egui::Context) {
                 Some((text, dir)) => {
                     // Expand shorthands (`run`, `pull`, …) the same way a
                     // typed command would be; pwsh has never heard of them.
-                    let line = shell::commands::expand_input(
-                        &text,
-                        state.clone_roots.last().map(String::as_str),
-                        Some(&dir),
-                    )
-                    .line;
+                    let line =
+                        shell::commands::expand_input(&text, &state.clone_roots, Some(&dir)).line;
                     state.start_running(&line, &dir, None, ctx);
                     return;
                 }

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BROWSER_COL_WIDTH, CWD_HIST_COL_WIDTH, REMOTE_COL_WIDTH, RIGHT_COL_WIDTH, applications,
-    central_reserve, clipboard, cmd_history, dirs, file_browser, global_search, remote,
+    central_reserve, clipboard, cmd_history, dirs, file_browser, git, global_search, remote,
     scale_panel_fonts, scratchpad, system_status, tabs, terminal,
 };
 use crate::state::State;
@@ -36,6 +36,7 @@ pub struct PanelVis {
     pub recent_cmds: bool,
     pub recent_cmds_in_dir: bool,
     pub remote_terminals: bool,
+    pub git: bool,
     pub file_browser: bool,
     pub path_editor: bool,
     pub clipboard: bool,
@@ -54,6 +55,7 @@ impl Default for PanelVis {
             recent_cmds: true,
             recent_cmds_in_dir: true,
             remote_terminals: false,
+            git: false,
             file_browser: true,
             path_editor: false,
             clipboard: false,
@@ -73,6 +75,7 @@ pub enum Pane {
     RecentDirs,
     Files,
     Remote,
+    Git,
     Terminal,
     CmdsThisDir,
     RecentCmds,
@@ -83,7 +86,7 @@ pub enum Pane {
     Search,
 }
 
-pub const PANE_COUNT: usize = 12;
+pub const PANE_COUNT: usize = 13;
 
 impl Pane {
     /// Every pane, left to right as they are until dragged elsewhere.
@@ -92,6 +95,7 @@ impl Pane {
         Self::RecentDirs,
         Self::Files,
         Self::Remote,
+        Self::Git,
         Self::Terminal,
         Self::CmdsThisDir,
         Self::RecentCmds,
@@ -110,6 +114,7 @@ impl Pane {
             Self::RecentDirs => "recent_dirs",
             Self::Files => "file_browser",
             Self::Remote => "remote_terminals",
+            Self::Git => "git",
             Self::Terminal => "terminal",
             Self::CmdsThisDir => "recent_cmds_in_dir",
             Self::RecentCmds => "recent_cmds",
@@ -128,6 +133,7 @@ impl Pane {
             Self::RecentDirs => "Recent dirs",
             Self::Files => "Files",
             Self::Remote => "Remote",
+            Self::Git => "Git",
             Self::Terminal => "Terminal",
             Self::CmdsThisDir => "Cmds this dir",
             Self::RecentCmds => "Recent cmds",
@@ -146,6 +152,7 @@ impl Pane {
             Self::RecentDirs => &mut vis.recent_dirs,
             Self::Files => &mut vis.file_browser,
             Self::Remote => &mut vis.remote_terminals,
+            Self::Git => &mut vis.git,
             Self::Terminal => &mut vis.terminal,
             Self::CmdsThisDir => &mut vis.recent_cmds_in_dir,
             Self::RecentCmds => &mut vis.recent_cmds,
@@ -168,6 +175,7 @@ impl Pane {
             Self::RecentDirs => dirs::RECENT_DIRS_COL_WIDTH,
             Self::Files => BROWSER_COL_WIDTH,
             Self::Remote => REMOTE_COL_WIDTH,
+            Self::Git => git::COL_WIDTH,
             Self::CmdsThisDir => CWD_HIST_COL_WIDTH,
             Self::RecentCmds => RIGHT_COL_WIDTH,
             Self::Clipboard => CLIPBOARD_COL_WIDTH,
@@ -180,6 +188,15 @@ impl Pane {
         }
     }
 
+    /// Width to leave for this pane while drawing earlier panes.
+    fn reserved_width(self) -> f32 {
+        match self {
+            Self::Git => git::MIN_COL_WIDTH,
+            Self::Applications => applications::MIN_COL_WIDTH,
+            _ => 0.,
+        }
+    }
+
     /// Its egui panel's id, which egui keeps (and saves) its width under.
     fn panel_id(self) -> &'static str {
         match self {
@@ -187,6 +204,7 @@ impl Pane {
             Self::RecentDirs => "recent_dirs_panel",
             Self::Files => "file_browser_panel",
             Self::Remote => "remote_terminals_panel",
+            Self::Git => "git_panel",
             Self::Terminal => "terminal_panel",
             Self::CmdsThisDir => "cwd_cmd_history_panel",
             Self::RecentCmds => "cmd_history_panel",
@@ -275,26 +293,19 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
             .or_else(|| (!right.is_empty()).then(|| right.remove(0)))
     };
 
-    // Keep enough room to read Applications even when the panes drawn before
-    // it would otherwise take all the space outside the terminal.
-    let mut applications_reserve =
-        if left.contains(&Pane::Applications) || right.contains(&Pane::Applications) {
-            applications::MIN_COL_WIDTH
-        } else {
-            0.
-        };
+    let mut reserved: f32 = left.iter().chain(&right).map(|p| p.reserved_width()).sum();
     let side_panes = left.into_iter().map(|pane| (pane, true)).chain(
         // From the window's edge in: the first one added is the rightmost.
         right.into_iter().rev().map(|pane| (pane, false)),
     );
     let mut rects = Vec::with_capacity(order.len());
+
     for (pane, is_left) in side_panes {
-        if pane == Pane::Applications {
-            applications_reserve = 0.;
-        }
-        let max = (central_reserve(ui, f32::INFINITY) - applications_reserve).max(0.);
+        reserved -= pane.reserved_width();
+        let max = (central_reserve(ui, f32::INFINITY) - reserved).max(0.);
         rects.push((pane, side_panel(state, ui, pane, is_left, max)));
     }
+
     match centre {
         Some(Pane::Terminal) => rects.push((Pane::Terminal, terminal_pane(state, ui))),
         Some(pane) => {
@@ -337,8 +348,8 @@ fn side_panel(state: &mut State, ui: &mut Ui, pane: Pane, left: bool, max: f32) 
         Panel::right(pane.panel_id())
     };
     let panel = panel.resizable(true).default_size(pane.default_width());
-    let panel = if pane == Pane::Applications {
-        panel.min_size(applications::MIN_COL_WIDTH)
+    let panel = if pane.reserved_width() > 0. {
+        panel.min_size(pane.reserved_width())
     } else {
         panel
     };
@@ -360,6 +371,7 @@ fn contents(state: &mut State, ui: &mut Ui, pane: Pane) {
         Pane::RecentDirs => dirs::dir_history(state, ui),
         Pane::Files => file_browser::draw(state, ui),
         Pane::Remote => remote::remote_terminals(state, ui),
+        Pane::Git => git::draw(state, ui),
         Pane::CmdsThisDir => cmd_history::cwd_cmd_history(state, ui),
         Pane::RecentCmds => cmd_history::cmd_history(state, ui),
         Pane::Clipboard => clipboard::draw(state, ui),

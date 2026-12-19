@@ -1037,6 +1037,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
             renamable: true,
             global: false,
             listed: &listed,
+            bookmarks: &state.dir_bookmarks,
         };
         if let Some(a) = row_action(ui, resp, row_file) {
             action = Some(a);
@@ -1433,6 +1434,8 @@ pub(super) struct RowFile<'a> {
     pub global: bool,
     /// The Search panel's dirs, for a folder's Add to search.
     pub listed: &'a Listed,
+    /// For a folder's Add / Remove bookmark.
+    pub bookmarks: &'a [PathBuf],
 }
 
 /// What `resp`, the Files row for `row`, was clicked, dragged or dropped on
@@ -1531,6 +1534,8 @@ pub(super) enum MenuItem {
     OpenFolder(PathBuf),
     /// Add the folder to the Search panel's dirs, or remove it.
     ToggleSearch(PathBuf),
+    /// Bookmark the folder, or remove its bookmark.
+    ToggleBookmark(PathBuf),
 }
 
 /// Adds a right-click menu item, and returns its response.
@@ -1824,6 +1829,17 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
             );
         }
         if let Some(r) = row.filter(|r| r.is_folder) {
+            let label = if r.bookmarks.iter().any(|p| p == r.path) {
+                "Remove bookmark"
+            } else {
+                "Add bookmark"
+            };
+            item(
+                ui,
+                Button::new(label),
+                MenuItem::ToggleBookmark(r.path.to_path_buf()),
+            );
+
             item(
                 ui,
                 Button::new(r.listed.toggle_label(r.path)),
@@ -1919,6 +1935,10 @@ pub(super) fn apply_row_action(state: &mut State, ui: &Ui, action: Option<RowAct
                 MenuItem::ToggleSearch(p) => {
                     let home = state.home.clone();
                     state.ui.search_panel.toggle_listed(&p, home.as_deref());
+                }
+                MenuItem::ToggleBookmark(p) => {
+                    let msg = state.toggle_bookmark(p);
+                    state.push_out(msg, OutType::StdOut);
                 }
                 item => open_from_menu(state, item),
             }
