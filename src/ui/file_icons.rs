@@ -1,9 +1,9 @@
 //! Icons for the Files listing's rows: a small picture to the left of a
 //! file's name, where a folder has its 📁, and the color the name is drawn
 //! in. The icon grid draws the same, larger, with a folder and a blank page
-//! of its own. Only common text, code, config, image and chemistry files are
-//! recognized, by extension or, for a few, by whole name; any other file gets
-//! an empty space the icon's size, so the names still line up.
+//! of its own. Only common text, code, config, image, archive and chemistry
+//! files are recognized, by extension or, for a few, by whole name; any other
+//! file gets an empty space the icon's size, so the names still line up.
 //!
 //! The icons are painted rather than emoji, so each can carry a letter and a
 //! color of its own:
@@ -12,6 +12,7 @@
 //!   (or a symbol, as `$` for shell scripts) on it.
 //! - Config (`.toml`, `.json`): a page with sliders on it.
 //! - Images (`.png`, `.jpg`): a framed picture of hills under a sun.
+//! - Archives (`.zip`, `.7z`, `.tar.gz`): a page with a zipper down it.
 //! - Chemistry (`.mol2`, `.xtc`, ORCA's `.gbw`): a hexagon, as a benzene
 //!   ring, with the format's initial. Teal for structures, slate blue for
 //!   quantum chemistry, coral for trajectories. Atoms on its corners in the
@@ -20,8 +21,8 @@
 //! Each language or format has its own color, from its logo or GitHub's
 //! language colors, lightened or darkened only as far as it takes to stand
 //! out from the panel. Every text, code and config file's name is one light
-//! blue, every image's the magenta `ls` gives images, and every chemistry
-//! file's amber.
+//! blue, every image's the magenta `ls` gives images, every archive's `ls`'s
+//! red for those, and every chemistry file's amber.
 
 use std::{ffi::OsStr, path::Path};
 
@@ -42,6 +43,8 @@ enum Icon {
     Config,
     /// A framed picture.
     Image,
+    /// A page filled with the type's color, with a zipper down it.
+    Archive,
     /// A hexagon filled with the type's color, with this character on it.
     Chem(char),
     /// A plain page, for a file of no known type (grid only).
@@ -106,6 +109,15 @@ const BY_EXTENSION: &[(&[&str], Icon, u32)] = &[
         Icon::Image,
         0,
     ),
+    // Cardboard. Compressed tars are known by their last extension.
+    (
+        &[
+            "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz", "zst",
+            "tzst", "lz4", "lzma", "cab",
+        ],
+        Icon::Archive,
+        0xC9A26B,
+    ),
     (&["mol2", "mol"], Icon::Chem('M'), STRUCTURE),
     (&["sdf"], Icon::Chem('S'), STRUCTURE),
     (&["cif", "mmcif"], Icon::Chem('C'), STRUCTURE),
@@ -147,12 +159,14 @@ const BY_NAME: &[(&[&str], Icon, u32)] = &[
 ];
 
 /// Name colors: a light blue for text, code and config files, for images
-/// the magenta `ls` gives them, and amber for chemistry files, each per panel
-/// theme.
+/// and archives the magenta and red `ls` gives them, and amber for chemistry
+/// files, each per panel theme.
 const TEXT_NAME_DARK: Color32 = Color32::from_rgb(0x8C, 0xC8, 0xFF);
 const TEXT_NAME_LIGHT: Color32 = Color32::from_rgb(0x1A, 0x62, 0xB4);
 const IMAGE_NAME_DARK: Color32 = Color32::from_rgb(0xE0, 0x7C, 0xE0);
 const IMAGE_NAME_LIGHT: Color32 = Color32::from_rgb(0xA0, 0x27, 0x9A);
+const ARCHIVE_NAME_DARK: Color32 = Color32::from_rgb(0xF0, 0x86, 0x7C);
+const ARCHIVE_NAME_LIGHT: Color32 = Color32::from_rgb(0xB3, 0x2D, 0x24);
 const CHEM_NAME_DARK: Color32 = Color32::from_rgb(0xF2, 0xB3, 0x5E);
 const CHEM_NAME_LIGHT: Color32 = Color32::from_rgb(0xA4, 0x5A, 0x00);
 
@@ -180,11 +194,19 @@ pub(super) struct FileType {
 }
 
 impl FileType {
+    /// For a file whose type has no icon: a blank page.
+    pub(super) const UNKNOWN: Self = Self {
+        icon: Icon::Blank,
+        color: BLANK,
+    };
+
     /// The color a name of this type is drawn in, on a `dark` panel or not.
     pub(super) fn name_color(self, dark: bool) -> Color32 {
         match (self.icon, dark) {
             (Icon::Image, true) => IMAGE_NAME_DARK,
             (Icon::Image, false) => IMAGE_NAME_LIGHT,
+            (Icon::Archive, true) => ARCHIVE_NAME_DARK,
+            (Icon::Archive, false) => ARCHIVE_NAME_LIGHT,
             (Icon::Chem(_), true) => CHEM_NAME_DARK,
             (Icon::Chem(_), false) => CHEM_NAME_LIGHT,
             (_, true) => TEXT_NAME_DARK,
@@ -244,12 +266,7 @@ pub(super) fn paint(ui: &Ui, slot: Rect, t: FileType, cut: bool) {
 /// `size` tall and centered in `rect`; ghosted if `cut`. Pages are filled,
 /// as Explorer's are.
 pub(super) fn paint_large(ui: &Ui, rect: Rect, t: Option<FileType>, size: f32, cut: bool) {
-    let t = t.unwrap_or(FileType {
-        icon: Icon::Blank,
-        color: BLANK,
-    });
-
-    paint_icon(ui, rect, t, size, true, cut);
+    paint_icon(ui, rect, t.unwrap_or(FileType::UNKNOWN), size, true, cut);
 }
 
 /// Paint a grid folder `size` tall, centered in `rect`; ghosted if `cut`.
@@ -307,18 +324,10 @@ fn paint_icon(ui: &Ui, slot: Rect, t: FileType, size: f32, filled: bool, cut: bo
         }
         Icon::Code(ch) => {
             let p = page(painter, slot, size, width);
-            let fold = fold(p);
-            shapes.push(Shape::convex_polygon(page_outline(p), t.color, stroke));
-            // The folded corner, a shade darker.
-            let corner = vec![
-                pos2(p.right() - fold, p.top()),
-                pos2(p.right() - fold, p.top() + fold),
-                pos2(p.right(), p.top() + fold),
-            ];
-            shapes.push(Shape::convex_polygon(corner, shade(t.color), stroke));
+            colored_page(&mut shapes, p, stroke, t.color);
 
             // A little below center, clear of the fold.
-            let center = p.center() + vec2(0.0, 0.2 * fold);
+            let center = p.center() + vec2(0.0, 0.2 * fold(p));
             shapes.push(glyph(painter, ch, 0.72 * size, center, t.color));
         }
         Icon::Chem(ch) => {
@@ -389,6 +398,40 @@ fn paint_icon(ui: &Ui, slot: Rect, t: FileType, size: f32, filled: bool, cut: bo
                 color,
             ));
         }
+        Icon::Archive => {
+            let p = page(painter, slot, size, width);
+            colored_page(&mut shapes, p, stroke, t.color);
+
+            // Whole pixels, so the teeth stay sharp in a list row.
+            let ppp = painter.pixels_per_point();
+            let px = |v: f32| (v * ppp).round().max(1.0) / ppp;
+            let tooth = vec2(px(0.14 * size), px(size / 12.0));
+            let top = pos2(px(p.center().x), px(p.top() + 0.5 * width));
+            let ink = ink_on(t.color);
+
+            // Teeth on alternate sides, then the pull.
+            const TEETH: usize = 6;
+            for i in 0..TEETH {
+                let x = if i % 2 == 0 { -tooth.x } else { 0.0 };
+                let min = top + vec2(x, i as f32 * tooth.y);
+                shapes.push(Shape::rect_filled(
+                    Rect::from_min_size(min, tooth),
+                    0.0,
+                    ink,
+                ));
+            }
+
+            let pull = Rect::from_min_size(
+                top + vec2(-tooth.x, TEETH as f32 * tooth.y),
+                vec2(2.0 * tooth.x, 3.0 * tooth.y),
+            );
+            shapes.push(Shape::rect_filled(pull, width, ink));
+
+            if filled {
+                let hole = pull.shrink2(vec2(0.55 * tooth.x, 0.8 * tooth.y));
+                shapes.push(Shape::rect_filled(hole, 0.5 * width, t.color));
+            }
+        }
         Icon::Blank => {
             let p = page(painter, slot, size, width);
             outlined_page(&mut shapes, p, stroke, fill);
@@ -438,19 +481,35 @@ fn outlined_page(shapes: &mut Vec<Shape>, page: Rect, stroke: Stroke, fill: Colo
     shapes.push(Shape::line(crease, stroke));
 }
 
+/// `page` filled with `color`, its folded corner a shade darker.
+fn colored_page(shapes: &mut Vec<Shape>, page: Rect, stroke: Stroke, color: Color32) {
+    let fold = fold(page);
+    shapes.push(Shape::convex_polygon(page_outline(page), color, stroke));
+    let corner = vec![
+        pos2(page.right() - fold, page.top()),
+        pos2(page.right() - fold, page.top() + fold),
+        pos2(page.right(), page.top() + fold),
+    ];
+    shapes.push(Shape::convex_polygon(corner, shade(color), stroke));
+}
+
 /// A darker shade for icon details.
 fn shade(color: Color32) -> Color32 {
     color.lerp_to_gamma(Color32::BLACK, 0.3)
 }
 
-/// `ch` in bold at font `size`, centered on `center`, in black or white,
-/// whichever reads better on `fill`.
-fn glyph(painter: &Painter, ch: char, size: f32, center: Pos2, fill: Color32) -> Shape {
-    let ink = if contrast(fill, Color32::BLACK) > contrast(fill, Color32::WHITE) {
+/// Black or white, whichever reads better on `fill`.
+fn ink_on(fill: Color32) -> Color32 {
+    if contrast(fill, Color32::BLACK) > contrast(fill, Color32::WHITE) {
         Color32::from_gray(16)
     } else {
         Color32::WHITE
-    };
+    }
+}
+
+/// `ch` in bold at font `size`, centered on `center`, in [ink_on] `fill`.
+fn glyph(painter: &Painter, ch: char, size: f32, center: Pos2, fill: Color32) -> Shape {
+    let ink = ink_on(fill);
     let font = FontId::new(size, ui::bold_family());
     let galley = painter.layout_no_wrap(ch.to_string(), font, ink);
 

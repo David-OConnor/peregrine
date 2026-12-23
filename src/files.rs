@@ -75,6 +75,8 @@ impl Delete {
 pub struct ZipJob {
     /// Extracting, rather than compressing.
     pub extracting: bool,
+    /// Set to stop it.
+    abort: Arc<AtomicBool>,
     /// Returns what it made: the archive, or the folder extracted to.
     handle: Option<JoinHandle<Result<PathBuf, String>>>,
 }
@@ -84,7 +86,7 @@ impl ZipJob {
     /// new zip archive in `dir` named as Explorer names one: after `lead`, so
     /// `notes.txt` makes `notes.zip`, or if that's taken, `notes (2).zip`.
     /// Entries are named by their paths relative to `dir`. `ctx` is repainted
-    /// when it's done. A failed archive is removed.
+    /// when it's done. A failed or aborted archive is removed.
     pub fn compress(mut srcs: Vec<PathBuf>, dir: PathBuf, lead: &Path, ctx: egui::Context) -> Self {
         let stem = if lead.is_dir() {
             lead.file_name()
@@ -98,9 +100,11 @@ impl ZipJob {
         srcs.sort_by_key(|p| p.components().count());
         srcs.dedup();
 
+        let abort = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&abort);
         let handle = thread::spawn(move || {
             let archive = crate::clipboard::free_name(&dir, name.as_ref(), false, true);
-            let result = write_zip(&archive, &srcs, &dir);
+            let result = write_zip(&archive, &srcs, &dir, &stop);
             if result.is_err() {
                 let _ = fs::remove_file(&archive);
             }
@@ -110,6 +114,7 @@ impl ZipJob {
 
         Self {
             extracting: false,
+            abort,
             handle: Some(handle),
         }
     }
@@ -118,18 +123,32 @@ impl ZipJob {
     /// it. Where everything in it is in one folder, that folder is what's
     /// made, as macOS and Linux file managers do; otherwise it's named after
     /// the archive. Either way it takes a free name, e.g. `notes (2)`. `ctx`
-    /// is repainted when it's done. A failed extraction's folder is removed.
+    /// is repainted when it's done. A failed or aborted extraction's folder is
+    /// removed.
     pub fn extract(archive: PathBuf, ctx: egui::Context) -> Self {
+        let abort = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&abort);
         let handle = thread::spawn(move || {
-            let result = extract_zip(&archive);
+            let result = extract_zip(&archive, &stop);
             ctx.request_repaint();
             result
         });
 
         Self {
             extracting: true,
+            abort,
             handle: Some(handle),
         }
+    }
+
+    /// Stop it. [Self::try_finish] then gives an error, once the partial
+    /// archive or folder is removed.
+    pub fn abort(&self) {
+        self.abort.store(true, Ordering::Relaxed);
+    }
+
+    pub fn aborted(&self) -> bool {
+        self.abort.load(Ordering::Relaxed)
     }
 
     pub fn try_finish(&mut self) -> Option<Result<PathBuf, String>> {
@@ -212,11 +231,13 @@ pub fn script_line(path: &Path) -> Option<String> {
 }
 
 /// Extract `archive` as [ZipJob::extract] says, returning the folder made.
-fn extract_zip(archive: &Path) -> Result<PathBuf, String> {
+/// Fails if `abort` is set.
+fn extract_zip(archive: &Path, abort: &AtomicBool) -> Result<PathBuf, String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", archive.display());
 
     let file = fs::File::open(archive).map_err(|e| err(&e))?;
-    let mut zip = zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| err(&e))?;
+    let reader = io::BufReader::new(AbortableRead { file, abort });
+    let mut zip = zip::ZipArchive::new(reader).map_err(|e| err(&e))?;
 
     // Leaves out the likes of `__MACOSX` and `.DS_Store` in looking for it.
     let filter = zip::read::root_dir_common_filter;
@@ -229,15 +250,17 @@ fn extract_zip(archive: &Path) -> Result<PathBuf, String> {
     let dest = crate::clipboard::free_name(dir, name.unwrap_or_default(), true, true);
     fs::create_dir(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
 
+    // Made just now, so there's nothing else in it.
+    let discard = |e: &dyn std::fmt::Display| {
+        let _ = fs::remove_dir_all(&dest);
+        err(e)
+    };
+
     let extracted = match root {
         Some(_) => zip.extract_unwrapped_root_dir(&dest, filter),
         None => zip.extract(&dest),
     };
-    if let Err(e) = extracted {
-        // Made just now, so there's nothing else in it.
-        let _ = fs::remove_dir_all(&dest);
-        return Err(err(&e));
-    }
+    extracted.map_err(|e| discard(&e))?;
 
     // Zip stores local times, but `extract` would take them for UTC.
     for i in 0..zip.len() {
@@ -258,6 +281,8 @@ fn extract_zip(archive: &Path) -> Result<PathBuf, String> {
             let _ = file.set_modified(time);
         }
     }
+
+    check_abort(abort).map_err(|e| discard(&e))?;
 
     Ok(dest)
 }
@@ -284,8 +309,13 @@ fn local_time(t: zip::DateTime) -> Option<SystemTime> {
 }
 
 /// Write `srcs` and everything in them to a new zip archive at `archive`,
-/// named relative to `dir` (see [ZipJob::compress]).
-fn write_zip(archive: &Path, srcs: &[PathBuf], dir: &Path) -> Result<(), String> {
+/// named relative to `dir` (see [ZipJob::compress]). Fails if `abort` is set.
+fn write_zip(
+    archive: &Path,
+    srcs: &[PathBuf],
+    dir: &Path,
+    abort: &AtomicBool,
+) -> Result<(), String> {
     let file = fs::File::create_new(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
     let mut zip = zip::ZipWriter::new(io::BufWriter::new(file));
 
@@ -304,7 +334,7 @@ fn write_zip(archive: &Path, srcs: &[PathBuf], dir: &Path) -> Result<(), String>
             .or_else(|| src.file_name().map(Path::new))
             .unwrap_or(src);
         let name: Vec<_> = rel.iter().map(|c| c.to_string_lossy()).collect();
-        add_to_zip(&mut zip, src, &name.join("/"), &mut within)?;
+        add_to_zip(&mut zip, src, &name.join("/"), &mut within, abort)?;
         added.push(src);
     }
 
@@ -312,19 +342,51 @@ fn write_zip(archive: &Path, srcs: &[PathBuf], dir: &Path) -> Result<(), String>
         .and_then(|w| w.into_inner().map_err(|e| e.into_error().into()))
         .map_err(|e| format!("{}: {e}", archive.display()))?;
 
+    check_abort(abort).map_err(|e| e.to_string())
+}
+
+/// An error if `abort` is set.
+fn check_abort(abort: &AtomicBool) -> io::Result<()> {
+    if abort.load(Ordering::Relaxed) {
+        return Err(io::Error::other("aborted"));
+    }
+
     Ok(())
+}
+
+/// Reads `file` until `abort` is set, then fails.
+struct AbortableRead<'a> {
+    file: fs::File,
+    abort: &'a AtomicBool,
+}
+
+impl io::Read for AbortableRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_abort(self.abort)?;
+
+        self.file.read(buf)
+    }
+}
+
+impl io::Seek for AbortableRead<'_> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
 }
 
 /// Add `path`, a file or folder and everything in it, to `zip` as `name`.
 /// Links are followed, except to a folder in `within` (canonical): one it's
-/// inside.
+/// inside. Fails if `abort` is set.
 fn add_to_zip<W: io::Write + io::Seek>(
     zip: &mut zip::ZipWriter<W>,
     path: &Path,
     name: &str,
     within: &mut Vec<PathBuf>,
+    abort: &AtomicBool,
 ) -> Result<(), String> {
     let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+
+    check_abort(abort).map_err(|e| err(&e))?;
 
     let md = fs::metadata(path).map_err(|e| err(&e))?;
     let options = zip::write::SimpleFileOptions::default()
@@ -347,7 +409,7 @@ fn add_to_zip<W: io::Write + io::Seek>(
         for entry in fs::read_dir(path).map_err(|e| err(&e))? {
             let entry = entry.map_err(|e| err(&e))?;
             let child = format!("{name}/{}", entry.file_name().to_string_lossy());
-            add_to_zip(zip, &entry.path(), &child, within)?;
+            add_to_zip(zip, &entry.path(), &child, within, abort)?;
         }
         within.pop();
 
@@ -356,8 +418,8 @@ fn add_to_zip<W: io::Write + io::Seek>(
 
     let options = options.large_file(md.len() >= u64::from(u32::MAX));
     zip.start_file(name, options).map_err(|e| err(&e))?;
-    let mut file = fs::File::open(path).map_err(|e| err(&e))?;
-    io::copy(&mut file, zip).map_err(|e| err(&e))?;
+    let file = fs::File::open(path).map_err(|e| err(&e))?;
+    io::copy(&mut AbortableRead { file, abort }, zip).map_err(|e| err(&e))?;
 
     Ok(())
 }

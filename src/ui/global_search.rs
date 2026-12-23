@@ -19,7 +19,7 @@ use super::{
 use crate::{
     deep_search::{self, DeepSearch},
     files,
-    state::State,
+    state::{Bookmarks, State},
 };
 
 pub(super) const COL_WIDTH: f32 = 340.;
@@ -382,7 +382,10 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
         "",
         &panel.selected,
         &listed,
-        &state.dir_bookmarks,
+        Bookmarks {
+            dirs: &state.dir_bookmarks,
+            files: &state.file_bookmarks,
+        },
         home,
         tab_distro.as_deref(),
         true,

@@ -21,7 +21,8 @@ use crate::{
     markdown::{self, Details},
     placement::Placement,
     ui::{
-        DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE, line_edit, scale_panel_fonts, scratchpad,
+        DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE, dirs, line_edit, scale_panel_fonts,
+        scratchpad,
         tab_keys::{self, TabAction},
         zoom,
     },
@@ -318,6 +319,8 @@ impl Inner {
             cache,
             servers,
             font_size,
+            bookmarks,
+            toggled,
             ..
         } = self;
         let font_size = font_size.get_or_insert(DEFAULT_FONT_SIZE);
@@ -378,9 +381,16 @@ impl Inner {
 
         // Panel and scroll state live in context-wide memory, so salt their
         // ids with the tab's: each tab keeps its own scroll position.
-        Panel::top(Id::new(("viewer_toolbar", id)))
+        let bookmarked = bookmarks.contains(&doc.listed);
+        let toggle = Panel::top(Id::new(("viewer_toolbar", id)))
             .resizable(false)
-            .show(ui, |ui| toolbar(doc, font_size, ui));
+            .show(ui, |ui| toolbar(doc, bookmarked, font_size, ui))
+            .inner;
+        if toggle {
+            toggled.push(doc.listed.clone());
+            // The main window's pass is what toggles it.
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
 
         let mut margin = Margin::symmetric(16, 8);
         if matches!(doc.kind, Kind::Code(_) | Kind::Text) || doc.editor.is_some() {
@@ -783,10 +793,13 @@ fn show_text(ui: &mut Ui, text: &Arc<str>, doc: &mut Doc) {
     gutter::paint(ui, gutter, &galley, pos, |_| None);
 }
 
-/// Path, notices, and the Reload / Open externally buttons, plus previous /
-/// next and zoom controls for an image, or `font_size`'s controls and the
-/// find bar under them for text.
-fn toolbar(doc: &mut Doc, font_size: &mut f32, ui: &mut Ui) {
+/// Path, notices, and the bookmark / Reload / Open externally buttons, plus
+/// previous / next and zoom controls for an image, or `font_size`'s controls
+/// and the find bar under them for text. Returns whether the bookmark button
+/// was clicked.
+fn toolbar(doc: &mut Doc, bookmarked: bool, font_size: &mut f32, ui: &mut Ui) -> bool {
+    let mut toggle = false;
+
     ui.horizontal_wrapped(|ui| {
         if doc.kind != Kind::Image {
             let editing = doc.editor.is_some();
@@ -877,6 +890,7 @@ fn toolbar(doc: &mut Doc, font_size: &mut f32, ui: &mut Ui) {
             _ if doc.kind != Kind::Image => font_controls(ui, font_size),
             _ => {}
         }
+        toggle = dirs::bookmark_star(ui, "file", bookmarked, false, false).clicked();
         ui.label(RichText::new(doc.path.display().to_string()).weak());
     });
     if doc.kind != Kind::Image {
@@ -903,6 +917,8 @@ fn toolbar(doc: &mut Doc, font_size: &mut f32, ui: &mut Ui) {
     if let Some(notice) = &doc.notice {
         ui.label(RichText::new(notice).color(ui.visuals().error_fg_color));
     }
+
+    toggle
 }
 
 /// − / + buttons for the text's font size, and the size between them, which

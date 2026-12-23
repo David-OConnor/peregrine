@@ -341,8 +341,8 @@ pub fn tabs_bar(state: &mut State, ui: &mut Ui) {
         }
 
         if cleanup_missing_button(ui) {
-            state.cleanup_missing_dirs(DirList::Bookmarks);
-            state.cleanup_missing_dirs(DirList::RecentDirs);
+            state.cleanup_missing(DirList::Bookmarks);
+            state.cleanup_missing(DirList::RecentDirs);
         }
 
         ui.separator();

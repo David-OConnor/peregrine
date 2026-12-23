@@ -47,7 +47,7 @@ use crate::{
     files::{FileDetails, FolderSize, SelectionSummary, format_size, open_with_default_app},
     path_color::{self},
     render_with_tilde, run_command,
-    state::{DirType, FileRename, State},
+    state::{DirType, FileRename, SavedEntry, State},
     submit_command,
     viewer::{ImagePreview, can_view},
 };
@@ -235,15 +235,19 @@ enum ListAction {
     NewTabSavedDir(PathBuf, DirList),
     /// Add or remove a dir from Bookmarks (the Recent dirs ★).
     ToggleBookmark(PathBuf),
+    /// [ListAction::ToggleBookmark] for a file.
+    ToggleFileBookmark(PathBuf),
     /// Open a file with the OS's default associated program, the way a
     /// double-click does in Explorer / a Linux file manager.
     OpenFile(PathBuf),
-    RemoveBookmark(usize),
+    /// Open a Recent dirs or Bookmarks row's file. See [open_saved_file].
+    OpenSavedFile(PathBuf, DirList),
+    RemoveBookmark(SavedEntry),
     SetBookmarkType(PathBuf, DirType),
     /// Move the bookmark the Bookmarks panel shows as the first number to
     /// the second, as dragging it there does. See [State::move_bookmark].
     MoveBookmark(usize, usize),
-    /// Drop a path from Recent dirs (the dir itself is untouched).
+    /// Drop a dir or file from Recent dirs (nothing on disk is touched).
     RemoveRecentDir(PathBuf),
     /// Add a dir to the Search panel's dirs, or remove it.
     ToggleSearch(PathBuf),
@@ -444,6 +448,39 @@ impl Divider {
     }
 }
 
+/// Open `file` in the viewer, or if it can't show it, the OS's default
+/// program. A Linux program runs, in WSL.
+fn open_file(state: &mut State, file: PathBuf) {
+    let tab_distro = state.here().map(|h| h.distro);
+    let runs = file_browser::Runs::of(&file, tab_distro.as_deref());
+    if let Some(distro) = runs.wsl_default() {
+        state.run_linux_program(&file, distro);
+        return;
+    }
+
+    if can_view(&file) {
+        state.file_viewers.open(file);
+        return;
+    }
+
+    match open_with_default_app(&file) {
+        Ok(()) => state.touch_recent_file(&file),
+        Err(e) => state.push_out(
+            format!("open: failed to open {}: {e}", file.display()),
+            OutType::StdErr,
+        ),
+    }
+}
+
+/// [open_file] for one picked from `from`: a Recent dirs or Bookmarks row, or
+/// a typed `bm <n>`. If it no longer exists, offers to remove it from its list
+/// instead.
+pub fn open_saved_file(state: &mut State, file: PathBuf, from: DirList) {
+    if !state.saved_file_missing(&file, from) {
+        open_file(state, file);
+    }
+}
+
 fn apply_action(state: &mut State, action: Option<ListAction>) {
     match action {
         Some(ListAction::ChangeDir(p)) => state.change_dir(p),
@@ -454,32 +491,20 @@ fn apply_action(state: &mut State, action: Option<ListAction>) {
             let msg = state.toggle_bookmark(p);
             state.push_out(msg, OutType::StdOut);
         }
-        // Any way, the file's dir moves to the top of Recent dirs. A Linux
-        // program runs, in WSL.
+        Some(ListAction::ToggleFileBookmark(p)) => {
+            let msg = state.toggle_file_bookmark(p);
+            state.push_out(msg, OutType::StdOut);
+        }
+        // The file's dir moves to the top of Recent dirs.
         Some(ListAction::OpenFile(p)) => {
-            let tab_distro = state.here().map(|h| h.distro);
-            let runs = file_browser::Runs::of(&p, tab_distro.as_deref());
-            if let Some(distro) = runs.wsl_default() {
-                state.run_linux_program(&p, distro);
-                return;
-            }
-
             if let Some(dir) = p.parent() {
                 state.touch_recent_dir(dir);
             }
-            if can_view(&p) {
-                state.file_viewers.open(p);
-            } else if let Err(e) = open_with_default_app(&p) {
-                state.push_out(
-                    format!("open: failed to open {}: {e}", p.display()),
-                    OutType::StdErr,
-                );
-            }
+            open_file(state, p);
         }
-        Some(ListAction::RemoveBookmark(i)) => {
-            if i < state.dir_bookmarks.len() {
-                let path = state.dir_bookmarks.remove(i);
-                state.refresh_bookmarks_filter();
+        Some(ListAction::OpenSavedFile(p, list)) => open_saved_file(state, p, list),
+        Some(ListAction::RemoveBookmark(entry)) => {
+            if let Some(path) = state.remove_bookmark(entry) {
                 state.push_out(
                     format!("Deleted bookmark: {}", path.display()),
                     OutType::StdOut,
@@ -937,7 +962,7 @@ pub fn draw(state: &mut State, ui: &mut Ui) {
 
     // File viewer windows are child viewports: they only stay open while
     // the main window's pass keeps showing them.
-    state.file_viewers.show(ui.ctx());
+    state.show_file_viewers(ui.ctx());
 
     // Likewise the PATH editor's window.
     path_panel::path_window(state, ui.ctx());

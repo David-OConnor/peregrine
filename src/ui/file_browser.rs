@@ -19,7 +19,7 @@ use crate::{
     drag_out,
     files::{self, FileSort, FilesView, SortKey},
     path_color, render_with_tilde,
-    state::{DirType, FileCreate, FileRename, State},
+    state::{Bookmarks, DirType, FileCreate, FileRename, State},
     ui,
     ui::{
         ListAction,
@@ -180,7 +180,7 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
             {
                 open_clicked = true;
             }
-            star_clicked = ui::dirs::bookmark_star(ui, bookmarked, false, true).clicked();
+            star_clicked = ui::dirs::bookmark_star(ui, "dir", bookmarked, false, true).clicked();
 
             // Left-aligned in whatever width the buttons leave.
             ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
@@ -490,6 +490,23 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
         if busy {
             ui.spinner();
         }
+
+        if let Some(job) = &state.zip_job {
+            let hover = if job.extracting {
+                "Stop extracting, and remove the partial folder"
+            } else {
+                "Stop compressing, and remove the partial archive"
+            };
+            let abort =
+                Button::new(RichText::new("Abort").color(ui.visuals().error_fg_color)).small();
+            if ui
+                .add_enabled(!job.aborted(), abort)
+                .on_hover_text(hover)
+                .clicked()
+            {
+                job.abort();
+            }
+        }
     });
 
     ui.horizontal_wrapped(|ui| {
@@ -699,7 +716,7 @@ pub(super) fn draw(state: &mut State, ui: &mut Ui) {
             &state.ui.files_search,
             &state.selection.paths,
             &listed,
-            &state.dir_bookmarks,
+            state.bookmarks(),
             home,
             tab_distro.as_deref(),
             false,
@@ -1117,7 +1134,7 @@ fn file_list(state: &mut State, ui: &mut Ui, search_changed: bool, arrow_moved: 
                     renamable: true,
                     global: false,
                     listed: &listed,
-                    bookmarks: &state.dir_bookmarks,
+                    bookmarks: state.bookmarks(),
                 };
                 if let Some(a) = row_action(ui, &resp, row_file) {
                     action = Some(a);
@@ -1234,7 +1251,9 @@ impl FileLayout {
 /// How a Files entry is drawn, in either view, or the tree.
 pub(super) struct EntryLook {
     is_selected: bool,
-    bookmark: Option<DirType>,
+    bookmarked: bool,
+    /// A bookmarked folder's category.
+    dir_type: Option<DirType>,
     /// On the clipboard to be moved; its icon is ghosted.
     cut: bool,
     file_type: Option<file_icons::FileType>,
@@ -1251,19 +1270,16 @@ impl EntryLook {
         cut: bool,
         dark: bool,
     ) -> Self {
-        let bookmark = (f.is_folder && state.dir_bookmarks.contains(&f.path))
-            .then(|| state.bookmark_type(&f.path));
+        let bookmarked = state.bookmarks().contains(&f.path, f.is_folder);
+        let dir_type = (f.is_folder && bookmarked).then(|| state.bookmark_type(&f.path));
         let file_type = if f.is_folder {
             None
         } else {
             file_icons::file_type(&f.path)
         };
 
-        let mut color = None;
+        let mut color = (bookmarked && !is_selected && !dark).then_some(BOOKMARKED_TEXT);
         if f.is_folder {
-            if bookmark.is_some() && !is_selected && !dark {
-                color = Some(BOOKMARKED_TEXT);
-            }
             // Same color this folder has in any path shown elsewhere.
             let path = render_with_tilde(&f.path, state.home.as_deref());
             if let Some(c) = path_color::last_color(&path, Some("~"), dark) {
@@ -1277,7 +1293,8 @@ impl EntryLook {
 
         Self {
             is_selected,
-            bookmark,
+            bookmarked,
+            dir_type,
             cut,
             file_type,
             color,
@@ -1285,7 +1302,7 @@ impl EntryLook {
     }
 
     fn highlight_bookmark(&self) -> bool {
-        self.bookmark.is_some() && !self.is_selected
+        self.bookmarked && !self.is_selected
     }
 }
 
@@ -1422,7 +1439,7 @@ impl IconGrid {
 
         // As a selectable button's frame.
         let visuals = ui.style().interact_selectable(resp, look.is_selected);
-        if look.is_selected || look.bookmark.is_some() || resp.hovered() {
+        if look.is_selected || look.bookmarked || resp.hovered() {
             let fill = if look.highlight_bookmark() {
                 bookmarked_fill(ui.visuals().dark_mode)
             } else {
@@ -1443,7 +1460,7 @@ impl IconGrid {
                 icon_rect,
                 self.icon,
                 look.cut,
-                look.bookmark.map(DirType::color),
+                look.dir_type.map(DirType::color),
             );
         } else {
             file_icons::paint_large(ui, icon_rect, look.file_type, self.icon, look.cut);
@@ -1513,8 +1530,8 @@ pub(super) struct RowFile<'a> {
     pub global: bool,
     /// The Search panel's dirs, for a folder's Add to search.
     pub listed: &'a Listed,
-    /// For a folder's Add / Remove bookmark.
-    pub bookmarks: &'a [PathBuf],
+    /// For Add / Remove bookmark.
+    pub bookmarks: Bookmarks<'a>,
 }
 
 /// What `resp`, the Files row for `row`, was clicked, dragged or dropped on
@@ -1615,6 +1632,8 @@ pub(super) enum MenuItem {
     ToggleSearch(PathBuf),
     /// Bookmark the folder, or remove its bookmark.
     ToggleBookmark(PathBuf),
+    /// Likewise, for a file.
+    ToggleFileBookmark(PathBuf),
 }
 
 /// Adds a right-click menu item, and returns its response.
@@ -1907,18 +1926,21 @@ fn context_menu(ui: &Ui, resp: &Response, row: Option<RowFile>) -> Option<MenuIt
                 MenuItem::Rename(r.path.to_path_buf()),
             );
         }
-        if let Some(r) = row.filter(|r| r.is_folder) {
-            let label = if r.bookmarks.iter().any(|p| p == r.path) {
+        if let Some(r) = row {
+            let label = if r.bookmarks.contains(r.path, r.is_folder) {
                 "Remove bookmark"
             } else {
                 "Add bookmark"
             };
-            item(
-                ui,
-                Button::new(label),
-                MenuItem::ToggleBookmark(r.path.to_path_buf()),
-            );
-
+            let path = r.path.to_path_buf();
+            let toggle = if r.is_folder {
+                MenuItem::ToggleBookmark(path)
+            } else {
+                MenuItem::ToggleFileBookmark(path)
+            };
+            item(ui, Button::new(label), toggle);
+        }
+        if let Some(r) = row.filter(|r| r.is_folder) {
             item(
                 ui,
                 Button::new(r.listed.toggle_label(r.path)),
@@ -1961,19 +1983,21 @@ pub(super) fn open_from_menu(state: &mut State, item: MenuItem) {
     match item {
         MenuItem::View(p) => state.file_viewers.open(p),
         #[cfg(windows)]
-        MenuItem::Edit(p) if viewer::is_image(&p) => {
-            if let Err(e) = files::open_in_paint(&p) {
+        MenuItem::Edit(p) if viewer::is_image(&p) => match files::open_in_paint(&p) {
+            Ok(()) => state.touch_recent_file(&p),
+            Err(e) => {
                 let msg = format!("open: failed to open {} in Paint: {e}", p.display());
                 state.push_out(msg, OutType::StdErr);
             }
-        }
+        },
         MenuItem::Edit(p) => state.file_viewers.edit(p),
-        MenuItem::Open(p) => {
-            if let Err(e) = files::open_with_default_app(&p) {
+        MenuItem::Open(p) => match files::open_with_default_app(&p) {
+            Ok(()) => state.touch_recent_file(&p),
+            Err(e) => {
                 let msg = format!("open: failed to open {}: {e}", p.display());
                 state.push_out(msg, OutType::StdErr);
             }
-        }
+        },
         _ => {}
     }
 }
@@ -2017,6 +2041,10 @@ pub(super) fn apply_row_action(state: &mut State, ui: &Ui, action: Option<RowAct
                 }
                 MenuItem::ToggleBookmark(p) => {
                     let msg = state.toggle_bookmark(p);
+                    state.push_out(msg, OutType::StdOut);
+                }
+                MenuItem::ToggleFileBookmark(p) => {
+                    let msg = state.toggle_file_bookmark(p);
                     state.push_out(msg, OutType::StdOut);
                 }
                 item => open_from_menu(state, item),
@@ -2807,7 +2835,7 @@ mod tests {
                 state.cwd[0] = source.clone();
                 state.refresh_browser_files();
                 state.dir_bookmarks = vec![bookmark.clone()];
-                state.recent_dirs = vec![shell::RecentDir {
+                state.recent_dirs = vec![shell::RecentPath {
                     path: recent.clone(),
                     dt: jiff::Timestamp::now(),
                 }];

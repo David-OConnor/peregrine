@@ -18,10 +18,12 @@ use crate::{
     OutType, path_color,
     path_color::Part,
     render_with_tilde,
-    state::{DirType, State},
+    state::{Bookmarks, DirType, SavedEntry, State},
     ui,
     ui::{
-        ListAction, file_browser, search, terminal,
+        ListAction, file_browser,
+        file_icons::{self, FileType},
+        search, terminal,
         tree::{self, TreeRow},
     },
 };
@@ -42,13 +44,14 @@ pub const DEFAULT_BOOKMARK_SORT: BookmarkSort = BookmarkSort::Proximity;
 /// How the Bookmarks panel orders its rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BookmarkSort {
-    /// Oldest first: the order [State::dir_bookmarks] keeps them in.
+    /// Oldest first, folders before files: the order [State::dir_bookmarks]
+    /// and [State::file_bookmarks] keep them in.
     Added,
     /// Most recently visited first; see [State::bookmark_visits].
     Recent,
-    /// By each dir's final name, ignoring case.
+    /// By final name, ignoring case.
     Alpha,
-    /// By path, so dirs in the same part of the tree sit together.
+    /// By path, so those in the same part of the tree sit together.
     Proximity,
     /// The order the user dragged them into; see [State::bookmark_order].
     Custom,
@@ -149,6 +152,16 @@ impl RowHighlight {
     }
 }
 
+/// The slot at the left of a row's button.
+#[derive(Clone, Copy)]
+enum RowSlot {
+    None,
+    /// A bookmarked dir's category tag.
+    Category(DirType),
+    /// A file's type icon, in a slot this wide.
+    File(f32),
+}
+
 /// How to highlight the row for `path`, if at all: as the active tab's dir,
 /// another open tab's, or with `bookmarked`, a bookmark.
 fn row_highlight(state: &State, path: &Path, bookmarked: bool) -> Option<RowHighlight> {
@@ -225,14 +238,15 @@ fn dir_label(
 /// A Bookmarks / Recent dirs row's button, labelled as [dir_label]. With
 /// `highlight` (see [row_highlight]), it's drawn on that one's background.
 /// When the label doesn't show the whole path (it's just the name, or
-/// truncated), the hover text does.
+/// truncated), the hover text does. With [RowSlot::File], `path`'s final part
+/// is in its file type's color.
 fn dir_button(
     ui: &mut Ui,
     prefix: String,
     path: &Path,
     opts: DirLabelOpts,
     highlight: Option<RowHighlight>,
-    tag: Option<DirType>,
+    slot: RowSlot,
 ) -> egui::Response {
     let dark = ui.visuals().dark_mode;
     let text_color = if highlight.is_some() && !dark {
@@ -240,12 +254,25 @@ fn dir_button(
     } else {
         Color32::PLACEHOLDER
     };
-    let parts = dir_parts(path, opts, dark);
+    let mut parts = dir_parts(path, opts, dark);
     let whole = !opts.names && parts_len(&parts) <= opts.max_len;
 
+    let file_type = file_icons::file_type(path);
+    if let RowSlot::File(_) = slot
+        && let Some(name) = parts.iter_mut().rfind(|p| p.color.is_some())
+    {
+        name.color = Some(file_type.map_or(text_color, |t| t.name_color(dark)));
+    }
+
+    let slot_width = match slot {
+        RowSlot::None => 0.,
+        RowSlot::Category(_) => tag_width(ui),
+        RowSlot::File(width) => width,
+    };
+
     let label = dir_label(ui, prefix, parts, opts.max_len, text_color);
-    let mut button = if tag.is_some() {
-        let space = Atom::default().atom_size(egui::vec2(tag_width(ui), 0.));
+    let mut button = if slot_width > 0. {
+        let space = Atom::default().atom_size(egui::vec2(slot_width, 0.));
 
         Button::new((space, label)).gap(0.)
     } else {
@@ -257,26 +284,20 @@ fn dir_button(
     }
 
     let resp = ui.add(button);
-    if let Some(kind) = tag
-        && ui.is_rect_visible(resp.rect)
-    {
+    if ui.is_rect_visible(resp.rect) {
         let mut rect = resp.rect;
-        rect.set_width(tag_width(ui));
-        let radius = CornerRadius {
-            ne: 0,
-            se: 0,
-            ..ui.style().interact(&resp).corner_radius
-        };
-        ui.painter().rect_filled(rect, radius, kind.color());
+        rect.set_width(slot_width);
 
-        let size = TextStyle::Button.resolve(ui.style()).size;
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            kind.tag(),
-            FontId::new(size, ui::bold_family()),
-            BOOKMARKED_TEXT,
-        );
+        match slot {
+            RowSlot::None => {}
+            RowSlot::Category(kind) => paint_category(ui, rect, kind, &resp),
+            RowSlot::File(_) => {
+                // Between the button's edge and the label.
+                let rect = rect.translate(egui::vec2(ui.spacing().button_padding.x / 2., 0.));
+                let t = file_type.unwrap_or(FileType::UNKNOWN);
+                file_icons::paint(ui, rect, t, false);
+            }
+        }
     }
 
     if whole {
@@ -286,9 +307,40 @@ fn dir_button(
     }
 }
 
+/// Paint the tag for `kind` over the left end, `rect`, of a row's button.
+fn paint_category(ui: &Ui, rect: Rect, kind: DirType, button: &egui::Response) {
+    let radius = CornerRadius {
+        ne: 0,
+        se: 0,
+        ..ui.style().interact(button).corner_radius
+    };
+    ui.painter().rect_filled(rect, radius, kind.color());
+
+    let size = TextStyle::Button.resolve(ui.style()).size;
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        kind.tag(),
+        FontId::new(size, ui::bold_family()),
+        BOOKMARKED_TEXT,
+    );
+}
+
 /// What a click on a Bookmarks / Recent dirs row (`list`) for `path` does: a
-/// left click cd's there, a middle click opens it in a new tab.
-fn dir_click(resp: &egui::Response, path: &Path, list: DirList) -> Option<ListAction> {
+/// left click cd's there, a middle click opens it in a new tab. For a file, a
+/// left click opens it.
+fn row_click(
+    resp: &egui::Response,
+    entry: SavedEntry,
+    path: &Path,
+    list: DirList,
+) -> Option<ListAction> {
+    if let SavedEntry::File(_) = entry {
+        return resp
+            .clicked()
+            .then(|| ListAction::OpenSavedFile(path.to_path_buf(), list));
+    }
+
     if resp.middle_clicked() {
         Some(ListAction::NewTabSavedDir(path.to_path_buf(), list))
     } else if resp.clicked() {
@@ -298,12 +350,13 @@ fn dir_click(resp: &egui::Response, path: &Path, list: DirList) -> Option<ListAc
     }
 }
 
-/// The Files and Recent dirs button that adds a dir to Bookmarks, or removes
-/// it: a gold ★ while it's bookmarked, otherwise ☆. `small` as for
-/// [Ui::small_button]. With `cwd` it's for the active tab's dir, which
+/// The Files, Recent dirs and viewer button that adds a `what` (`dir` or
+/// `file`) to the bookmarks, or removes it: a gold ★ while it's bookmarked,
+/// otherwise ☆. `small` as for [Ui::small_button]. With `cwd` it's for the active tab's dir, which
 /// [terminal::TOGGLE_BOOKMARK] toggles too, so the hover text names that.
 pub(super) fn bookmark_star(
     ui: &mut Ui,
+    what: &str,
     bookmarked: bool,
     small: bool,
     cwd: bool,
@@ -311,15 +364,18 @@ pub(super) fn bookmark_star(
     let (text, hover) = if bookmarked {
         (
             RichText::new(STAR_ON.to_string()).color(STAR_COLOR),
-            "Remove this dir from bookmarks",
+            format!("Remove this {what} from bookmarks"),
         )
     } else {
-        (RichText::new(STAR_OFF.to_string()), "Bookmark this dir")
+        (
+            RichText::new(STAR_OFF.to_string()),
+            format!("Bookmark this {what}"),
+        )
     };
     let hover = if cwd {
         format!("{hover} ({})", bookmark_shortcut(ui))
     } else {
-        hover.to_owned()
+        hover
     };
 
     let mut button = Button::new(text);
@@ -373,7 +429,7 @@ fn cwd_bookmark_button(ui: &mut Ui, state: &State) -> egui::Response {
 /// columns don't shift while typing.
 fn dir_label_chars<'a>(
     ui: &Ui,
-    paths: impl Iterator<Item = &'a PathBuf>,
+    paths: impl Iterator<Item = &'a Path>,
     opts: DirLabelOpts,
 ) -> usize {
     let dark = ui.visuals().dark_mode;
@@ -385,9 +441,9 @@ fn dir_label_chars<'a>(
 }
 
 /// The `Paths | Names` selector at the top of the Bookmarks / Recent dirs
-/// panels: whether each row shows the dir's path or just its final name. How
-/// many characters of it to show is in the Settings window. `what` names the
-/// panel's dirs, for the tooltips. Added to `ui`'s row, for the caller to lay
+/// panels: whether each row shows its path or just its final name. How many
+/// characters of it to show is in the Settings window. `what` names the
+/// panel's rows, for the tooltips. Added to `ui`'s row, for the caller to lay
 /// out.
 fn dir_label_mode_control(ui: &mut Ui, names: &mut bool, what: &str) {
     ui.selectable_value(names, false, "Paths")
@@ -403,13 +459,17 @@ fn dir_label_mode_control(ui: &mut Ui, names: &mut bool, what: &str) {
 
 /// Width of a (non-small) button labelled `text`, padding included.
 pub(super) fn button_width(ui: &Ui, text: &str) -> f32 {
+    button_text_width(ui, text) + 2.0 * ui.spacing().button_padding.x
+}
+
+fn button_text_width(ui: &Ui, text: &str) -> f32 {
     let font = TextStyle::Button.resolve(ui.style());
-    let text_width = ui.ctx().fonts_mut(|f| {
+
+    ui.ctx().fonts_mut(|f| {
         f.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
             .size()
             .x
-    });
-    text_width + 2.0 * ui.spacing().button_padding.x
+    })
 }
 
 /// The Bookmarks / Recent dirs "Cleanup" button, for `list`. Returns
@@ -417,8 +477,8 @@ pub(super) fn button_width(ui: &Ui, text: &str) -> f32 {
 pub(super) fn cleanup_missing_button(ui: &mut Ui) -> bool {
     ui.button("Cleanup")
         .on_hover_text(
-            "Remove bookmarks and recent directory history that no longer exist on disk. Only the list changes; \
-             nothing on disk is touched.",
+            "Remove bookmarks, and recent directories and files, that no longer exist on disk. Only the lists \
+             change; nothing on disk is touched.",
         )
         .clicked()
 }
@@ -441,39 +501,41 @@ fn dir_col_width(ui: &Ui, prefix_chars: usize, label_chars: usize, buttons: &[ch
     ui::chars_width(ui, TextStyle::Button, (prefix_chars + label_chars) as f32) + glyphs + extra
 }
 
-/// A row of the Bookmarks panel, in [sort_bookmarks]'s order. Its item is
-/// an index into [State::dir_bookmarks].
-pub type BookmarkRow = TreeRow<usize>;
+/// A row of the Bookmarks panel, in [sort_bookmarks]'s order.
+pub type BookmarkRow = TreeRow<SavedEntry>;
 
 /// The order the Bookmarks panel lists `bookmarks` in for `sort`. A bookmark
 /// whose parent dir is also bookmarked is nested under it, among its siblings
 /// in that order. `custom` is the order for [BookmarkSort::Custom]; bookmarks
-/// it doesn't name (added since) follow it, oldest first. `visits` is for
-/// [BookmarkSort::Recent], most recent last; a bookmark goes by the latest
-/// visit to it or anything nested under it. Unvisited ones follow, oldest
-/// first.
+/// it doesn't name (added since) follow it, as for [BookmarkSort::Added].
+/// `visits` is for [BookmarkSort::Recent], most recent last; a bookmark goes
+/// by the latest visit to it or anything nested under it. Unvisited ones
+/// follow, as for Added.
 pub fn sort_bookmarks(
-    bookmarks: &[PathBuf],
+    bookmarks: Bookmarks,
     sort: BookmarkSort,
     custom: &[PathBuf],
     visits: &[PathBuf],
 ) -> Vec<BookmarkRow> {
+    // Dirs come first, so a dir's index here is its index in `bookmarks.dirs`.
+    let (entries, paths): (Vec<SavedEntry>, Vec<&Path>) = bookmarks.entries().unzip();
+
     // Each bookmark's parent dir's bookmark, if that's one.
-    let parent: Vec<Option<usize>> = bookmarks
+    let parent: Vec<Option<usize>> = paths
         .iter()
         .map(|b| {
             b.parent()
-                .and_then(|p| bookmarks.iter().position(|o| o == p))
+                .and_then(|p| bookmarks.dirs.iter().position(|o| o == p))
         })
         .collect();
 
-    let mut order: Vec<usize> = (0..bookmarks.len()).collect();
+    let mut order: Vec<usize> = (0..paths.len()).collect();
 
-    // These sorts are stable, so ties stay oldest first.
+    // These sorts are stable, so ties stay in the order added.
     match sort {
         BookmarkSort::Added => {}
         BookmarkSort::Recent => {
-            let own: Vec<Option<usize>> = bookmarks
+            let own: Vec<Option<usize>> = paths
                 .iter()
                 .map(|b| visits.iter().position(|p| p == b))
                 .collect();
@@ -493,19 +555,19 @@ pub fn sort_bookmarks(
         }
         // The same name in two places goes by path.
         BookmarkSort::Alpha => {
-            order.sort_by_cached_key(|&i| (dir_name_key(&bookmarks[i]), tree_key(&bookmarks[i])))
+            order.sort_by_cached_key(|&i| (dir_name_key(paths[i]), tree_key(paths[i])))
         }
-        BookmarkSort::Proximity => order.sort_by_cached_key(|&i| tree_key(&bookmarks[i])),
+        BookmarkSort::Proximity => order.sort_by_cached_key(|&i| tree_key(paths[i])),
         BookmarkSort::Custom => order.sort_by_cached_key(|&i| {
             custom
                 .iter()
-                .position(|p| *p == bookmarks[i])
+                .position(|p| p == paths[i])
                 .unwrap_or(usize::MAX)
         }),
     }
 
     // Each bookmark's children, and those with no bookmarked parent, in order.
-    let mut children = vec![Vec::new(); bookmarks.len()];
+    let mut children = vec![Vec::new(); paths.len()];
     let mut top = Vec::new();
     for &i in &order {
         match parent[i] {
@@ -515,6 +577,12 @@ pub fn sort_bookmarks(
     }
 
     tree::flatten(&top, |i| children[i].clone())
+        .into_iter()
+        .map(|r| TreeRow {
+            item: entries[r.item],
+            lines: r.lines,
+        })
+        .collect()
 }
 
 /// `path`'s final name, lowercased, to sort by. A root (e.g. `C:\`), which
@@ -526,8 +594,8 @@ fn dir_name_key(path: &Path) -> String {
         .to_lowercase()
 }
 
-/// `path`'s components, lowercased, to sort by: each dir then comes right
-/// after its parent, among its siblings, so dirs near each other in the tree
+/// `path`'s components, lowercased, to sort by: each one then comes right
+/// after its parent, among its siblings, so those near each other in the tree
 /// sit together. Sorting the path as text wouldn't quite: `a b` would split
 /// `a` from `a/x`, since a space sorts before the separator.
 fn tree_key(path: &Path) -> Vec<String> {
@@ -538,25 +606,21 @@ fn tree_key(path: &Path) -> Vec<String> {
 
 /// The Bookmarks panel's sort modes, with each button's label and hover text.
 const BOOKMARK_SORTS: [(BookmarkSort, &str, &str); 5] = [
-    (
-        BookmarkSort::Alpha,
-        "A-Z",
-        "Alphabetically, by each dir's final name",
-    ),
+    (BookmarkSort::Alpha, "A-Z", "Alphabetically, by final name"),
     (
         BookmarkSort::Added,
         "Added",
-        "In the order they were bookmarked, oldest first",
+        "In the order they were bookmarked, oldest first, folders before files",
     ),
     (
         BookmarkSort::Recent,
         "Recent",
-        "Most recently visited first",
+        "Most recently visited or opened first",
     ),
     (
         BookmarkSort::Proximity,
         "Prox",
-        "By path, so dirs in the same part of the file system sit together",
+        "By path, so those in the same part of the file system sit together",
     ),
     (
         BookmarkSort::Custom,
@@ -604,15 +668,16 @@ fn bookmark_drop_slot(rows: &[(usize, Rect)], pos: Pos2, gap: f32) -> Option<(us
     Some((slot, y, rect.x_range()))
 }
 
-/// Display directory bookmarks as a clickable list, in columns when the panel
-/// is wide enough, in the order picked at the top (see [sort_bookmarks]), with
-/// each bookmark nested under its parent dir's, if that's bookmarked too. The
+/// Display bookmarks as a clickable list, in columns when the panel is wide
+/// enough, in the order picked at the top (see [sort_bookmarks]), with each
+/// bookmark nested under its parent dir's, if that's bookmarked too. The
 /// active tab's dir has a gold background, and other open tabs' dirs a blue
 /// one (see [RowHighlight]).
 /// Clicking a row cd's to that bookmark, and middle-clicking opens it in a new
-/// tab; in Custom order, dragging it moves it. The `x` removes it from the
-/// list, and "Cleanup missing" removes every bookmark whose dir is gone. The
-/// search box filters by case-insensitive substring against the full path.
+/// tab; a file's row opens the file. In Custom order, dragging a row moves it.
+/// The `x` removes it from the list, and "Cleanup" removes every bookmark
+/// that's gone from disk. The search box filters by case-insensitive substring
+/// against the full path.
 pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
     ui::panel_header(ui, "Bookmarks", &mut state.ui.panel_vis.bookmarks);
 
@@ -657,10 +722,11 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             file_browser::drag_autoscroll(ui);
+            let bookmarks = state.bookmarks();
             let sorted = &state.ui.bookmarks_sorted;
             // `"<n>: "`, sized for the largest number.
             let prefix_chars = sorted.len().to_string().len() + 2;
-            let label_chars = dir_label_chars(ui, state.dir_bookmarks.iter(), opts);
+            let label_chars = dir_label_chars(ui, bookmarks.entries().map(|(_, p)| p), opts);
             let indent = ui.spacing().indent;
             let depth = sorted.iter().map(|r| r.lines.len()).max().unwrap_or(0);
             let min_width = dir_col_width(ui, prefix_chars, label_chars, &['x'])
@@ -682,23 +748,26 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
             let mut dropped = None;
 
             // Rows are numbered by their place in the panel's order, which is
-            // what `bm <n>` takes; `i` indexes `dir_bookmarks`.
+            // what `bm <n>` takes.
             ui::list_columns(ui, &state.ui.bookmarks_filter, min_width, |ui, n| {
-                let Some(entry) = sorted.get(n) else {
+                let Some(TreeRow { item: entry, lines }) = sorted.get(n) else {
                     return;
                 };
-                let i = entry.item;
-                let bm = &state.dir_bookmarks[i];
-                let lines: &[bool] = if nest { &entry.lines } else { &[] };
+                let Some(bm) = bookmarks.path(*entry) else {
+                    return;
+                };
+
+                // For a dir.
+                let kind = matches!(entry, SavedEntry::Dir(_)).then(|| state.bookmark_type(bm));
+                let lines: &[bool] = if nest { lines } else { &[] };
                 let left = ui.cursor().min.x;
 
                 let row = ui.horizontal(|ui| {
                     ui.add_space(lines.len() as f32 * indent);
 
                     let highlight = row_highlight(state, bm, false);
-                    let kind = state.bookmark_type(bm);
-                    let mut resp =
-                        dir_button(ui, format!("{n}: "), bm, opts, highlight, Some(kind));
+                    let slot = kind.map_or(RowSlot::File(tag_width(ui)), RowSlot::Category);
+                    let mut resp = dir_button(ui, format!("{n}: "), bm, opts, highlight, slot);
                     if draggable {
                         // A press that moves becomes a drag; one that doesn't
                         // is still a click.
@@ -711,37 +780,31 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
                         }
                     }
 
-                    if let Some(a) = dir_click(&resp, bm, DirList::Bookmarks) {
+                    if let Some(a) = row_click(&resp, *entry, bm, DirList::Bookmarks) {
                         action = Some(a);
                     }
                     resp.context_menu(|ui| {
-                        if ui.button(listed.toggle_label(bm)).clicked() {
-                            action = Some(ListAction::ToggleSearch(bm.clone()));
-                        }
+                        if let Some(kind) = kind {
+                            if ui.button(listed.toggle_label(bm)).clicked() {
+                                action = Some(ListAction::ToggleSearch(bm.to_path_buf()));
+                            }
 
-                        ui.separator();
-                        let size =
-                            egui::vec2(tag_width(ui), ui.text_style_height(&TextStyle::Body));
-                        for (category, label) in DIR_TYPES {
-                            let tag = RichText::new(format!(" {} ", category.tag()))
-                                .background_color(category.color())
-                                .color(BOOKMARKED_TEXT)
-                                .atom_size(size);
-
-                            if ui.radio(kind == category, (tag, label)).clicked() {
-                                action = Some(ListAction::SetBookmarkType(bm.clone(), category));
+                            ui.separator();
+                            if let Some(category) = category_menu(ui, kind) {
+                                let bm = bm.to_path_buf();
+                                action = Some(ListAction::SetBookmarkType(bm, category));
                                 ui.close();
                             }
+                            ui.separator();
                         }
 
-                        ui.separator();
                         if ui.button("Remove from bookmarks").clicked() {
-                            action = Some(ListAction::RemoveBookmark(i));
+                            action = Some(ListAction::RemoveBookmark(*entry));
                         }
                     });
 
                     if ui.small_button("x").clicked() {
-                        action = Some(ListAction::RemoveBookmark(i));
+                        action = Some(ListAction::RemoveBookmark(*entry));
                     }
                 });
 
@@ -749,7 +812,10 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
                 tree::paint_lines(ui, lines, left, end, row.response.rect.y_range(), gap);
 
                 let y = row.response.rect.y_range();
-                file_browser::saved_dir_drop_target(ui, drop_row_rect(ui, y, single_column), bm);
+                if kind.is_some() {
+                    let rect = drop_row_rect(ui, y, single_column);
+                    file_browser::saved_dir_drop_target(ui, rect, bm);
+                }
                 rows.push((n, Rect::from_x_y_ranges(ui.max_rect().x_range(), y)));
             });
 
@@ -778,24 +844,44 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
     ui::apply_action(state, action);
 }
 
+/// The category choices in a bookmarked dir's menu. Returns the one picked.
+fn category_menu(ui: &mut Ui, current: DirType) -> Option<DirType> {
+    let size = egui::vec2(tag_width(ui), ui.text_style_height(&TextStyle::Body));
+    let mut picked = None;
+
+    for (category, label) in DIR_TYPES {
+        let tag = RichText::new(format!(" {} ", category.tag()))
+            .background_color(category.color())
+            .color(BOOKMARKED_TEXT)
+            .atom_size(size);
+
+        if ui.radio(current == category, (tag, label)).clicked() {
+            picked = Some(category);
+        }
+    }
+
+    picked
+}
+
 /// Display recent directories we've executed a command from or acted on in
-/// the Files panel (see [State::touch_recent_dir]), as a clickable list, in
-/// columns when the panel is wide enough. Newest first. The active tab's dir
-/// has a gold background, other open tabs' dirs a blue one, and other dirs
-/// that are also bookmarked a green one (see [RowHighlight]). In
-/// "Names" mode each name takes its parent dir's color, so siblings group
-/// visually. Clicking a row cd's there, and middle-clicking opens it in a new
-/// tab. The ★ adds the row's dir to Bookmarks or removes it (see
-/// [bookmark_star]), the `x` removes a row from the list, and "Cleanup
-/// missing" removes every row whose dir is gone. The search box filters by
-/// case-insensitive substring against the full path.
+/// the Files panel (see [State::touch_recent_dir]), and files we've opened, as
+/// a clickable list, in columns when the panel is wide enough. Newest first.
+/// Only dirs are numbered, as `cd <n>` takes them. The active tab's dir
+/// has a gold background, other open tabs' dirs a blue one, and other rows
+/// that are also bookmarked a green one (see [RowHighlight]). In "Names" mode
+/// each dir's name takes its parent's color, so siblings group visually.
+/// Clicking a row cd's there, and middle-clicking opens it in a new tab; a
+/// file's row opens the file. The ★ adds the row to Bookmarks or removes it
+/// (see [bookmark_star]), as does a file's right-click menu. The `x` removes a
+/// row from the list, and "Cleanup" removes every row that's gone from disk.
+/// The search box filters by case-insensitive substring against the full path.
 pub(super) fn dir_history(state: &mut State, ui: &mut Ui) {
     ui::panel_header(ui, "Recent dirs", &mut state.ui.panel_vis.recent_dirs);
 
     // The search box shares the selector's row, as much of it as that leaves.
     let searched = ui
         .horizontal_wrapped(|ui| {
-            dir_label_mode_control(ui, &mut state.recent_dir_names, "recent dir");
+            dir_label_mode_control(ui, &mut state.recent_dir_names, "row");
             search::inline_search_box(ui, &mut state.ui.recent_dirs_search, "recent_dirs_search")
         })
         .inner;
@@ -819,30 +905,74 @@ pub(super) fn dir_history(state: &mut State, ui: &mut Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             file_browser::drag_autoscroll(ui);
-            // Render newest-first so the most-recently-used dirs are at the top.
-            let rows: Vec<usize> = state.ui.recent_dirs_filter.iter().rev().copied().collect();
+            let rows = &state.ui.recent_dirs_filter;
             // `"<i>: "`, sized for the largest index.
-            let prefix_chars = state.recent_dirs.len().to_string().len() + 2;
-            let paths = state.recent_dirs.iter().map(|r| &r.path);
-            let label_chars = dir_label_chars(ui, paths, opts);
-            let min_width = dir_col_width(ui, prefix_chars, label_chars, &[STAR_OFF, 'x']);
+            let digits = state.recent_dirs.len().to_string().len();
+            let paths = state.recent_dirs.iter().chain(&state.recent_files);
+            let label_chars = dir_label_chars(ui, paths.map(|r| r.path.as_path()), opts);
+            let min_width = dir_col_width(ui, digits + 2, label_chars, &[STAR_OFF, 'x']);
             let single_column = rows.len() == 1 || ui::list_column_count(ui, min_width) == 1;
+            // A file's icon takes the place of the number.
+            let icon_width = button_text_width(ui, &format!("{}: ", "0".repeat(digits)))
+                .max(file_icons::slot_size(ui).x + ui.spacing().button_padding.x);
 
-            ui::list_columns(ui, &rows, min_width, |ui, i| {
-                let Some(r) = state.recent_dirs.get(i) else {
+            // Rows are all one height, so once one's drawn, those out of view are
+            // skipped: the list can be long.
+            let mut row_height = None;
+
+            ui::list_columns(ui, rows, min_width, |ui, entry| {
+                if let Some(height) = row_height {
+                    let size = egui::vec2(1., height);
+                    if !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, size)) {
+                        ui.allocate_space(size);
+                        return;
+                    }
+                }
+
+                let (recent, is_dir) = match entry {
+                    SavedEntry::Dir(i) => (state.recent_dirs.get(i), true),
+                    SavedEntry::File(i) => (state.recent_files.get(i), false),
+                };
+                let Some(r) = recent else {
                     return;
                 };
 
-                let bookmarked = state.dir_bookmarks.contains(&r.path);
+                let bookmarked = state.bookmarks().contains(&r.path, is_dir);
+                let toggle = || {
+                    if is_dir {
+                        ListAction::ToggleBookmark(r.path.clone())
+                    } else {
+                        ListAction::ToggleFileBookmark(r.path.clone())
+                    }
+                };
+
                 let row = ui.horizontal(|ui| {
                     let highlight = row_highlight(state, &r.path, bookmarked);
-                    let resp = dir_button(ui, format!("{i}: "), &r.path, opts, highlight, None);
-                    if let Some(a) = dir_click(&resp, &r.path, DirList::RecentDirs) {
+                    let (prefix, slot) = match entry {
+                        SavedEntry::Dir(i) => (format!("{i}: "), RowSlot::None),
+                        SavedEntry::File(_) => (String::new(), RowSlot::File(icon_width)),
+                    };
+                    let resp = dir_button(ui, prefix, &r.path, opts, highlight, slot);
+                    if let Some(a) = row_click(&resp, entry, &r.path, DirList::RecentDirs) {
                         action = Some(a);
                     }
 
-                    if bookmark_star(ui, bookmarked, true, false).clicked() {
-                        action = Some(ListAction::ToggleBookmark(r.path.clone()));
+                    if !is_dir {
+                        resp.context_menu(|ui| {
+                            let label = if bookmarked {
+                                "Remove bookmark"
+                            } else {
+                                "Add bookmark"
+                            };
+                            if ui.button(label).clicked() {
+                                action = Some(toggle());
+                            }
+                        });
+                    }
+
+                    let what = if is_dir { "dir" } else { "file" };
+                    if bookmark_star(ui, what, bookmarked, true, false).clicked() {
+                        action = Some(toggle());
                     }
 
                     if ui
@@ -853,8 +983,12 @@ pub(super) fn dir_history(state: &mut State, ui: &mut Ui) {
                         action = Some(ListAction::RemoveRecentDir(r.path.clone()));
                     }
                 });
-                let rect = drop_row_rect(ui, row.response.rect.y_range(), single_column);
-                file_browser::saved_dir_drop_target(ui, rect, &r.path);
+                row_height = Some(row.response.rect.height());
+
+                if is_dir {
+                    let rect = drop_row_rect(ui, row.response.rect.y_range(), single_column);
+                    file_browser::saved_dir_drop_target(ui, rect, &r.path);
+                }
             });
         });
 
@@ -883,11 +1017,24 @@ pub(super) fn stale_dir_popup(state: &mut State, ctx: &egui::Context) {
     let shown = render_with_tilde(&path, home.as_deref());
     let gui_font_size = state.gui_font_size;
 
+    let is_file = match list {
+        DirList::Bookmarks => state.file_bookmarks.contains(&path),
+        DirList::RecentDirs => state.recent_files.iter().any(|r| r.path == path),
+    };
+    let entry_name = match list {
+        DirList::RecentDirs if is_file => "recent file",
+        _ => list.entry_name(),
+    };
+
     // `Some(true)` to remove, `Some(false)` to keep.
     let mut remove = None;
     let modal = Modal::new(egui::Id::new("stale_dir_popup")).show(ctx, |ui| {
         ui::scale_panel_fonts(ui, gui_font_size);
-        ui.heading("Directory not found");
+        ui.heading(if is_file {
+            "File not found"
+        } else {
+            "Directory not found"
+        });
         ui.add_space(4.);
 
         let mut msg = ui::path_job(ui, &path, home.as_deref());
@@ -930,7 +1077,7 @@ pub(super) fn stale_dir_popup(state: &mut State, ctx: &egui::Context) {
             );
 
             let remove_btn = ui.button(label);
-            let keep_btn = ui.button(format!("Keep this {}", list.entry_name()));
+            let keep_btn = ui.button(format!("Keep this {entry_name}"));
 
             // Hold keyboard focus inside the popup, starting on Keep: the
             // input row behind it would otherwise keep its focus and take

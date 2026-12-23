@@ -53,11 +53,11 @@ The UI is divided into *panels*, most of which are organized horizontally in the
 
 
 ### Bookmarks
-Bookmarked directories. Add the current directory with the **Ctrl + B** hotkey, or with the *Bookmark* star-icon buttons on the *Bookmarks* or *Files* panes. These are listed, and have priority for CLI autocomplete.
+Bookmarked directories and files. Add the current directory with the **Ctrl + B** hotkey, or with the *Bookmark* star-icon buttons on the *Bookmarks* or *Files* panes. Add a file from its right-click menu, or with the viewer's star button. These are listed, and have priority for CLI autocomplete.
 
 
 ### Recent directories
-A list of directories you recently performed a command in. Ones you passed through transiently are not added. These are listed, and have priority for CLI autocomplete (Behind bookmarks)
+A list of directories you recently performed a command in, and files you recently opened. Directories you passed through transiently are not added. These are listed, and have priority for CLI autocomplete (Behind bookmarks)
 
 
 ### File browser

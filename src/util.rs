@@ -6,15 +6,15 @@ use std::{
 };
 
 use shell::{
-    DirList, clone_root, commands, commands::Frontend, find_bookmark, path_from_args, resolve_cd,
-    resolve_root, ssh,
+    DirList, clone_root, commands, commands::Frontend, find_bookmark, find_file, path_from_args,
+    resolve_cd, resolve_root, ssh,
 };
 
 use crate::{
     OutType, out_type_for, path_color,
     remote::Remote,
-    state::State,
-    util,
+    state::{SavedEntry, State},
+    ui, util,
     wsl::{self, Here},
 };
 
@@ -191,14 +191,28 @@ pub fn handle_cmd(state: &mut State, cmd: &str, input: &str, args: &str, ctx: &e
             }
         }
 
-        // A file in a viewer window; `edit` opens it in edit mode.
+        // A file in a viewer window; `edit` opens it in edit mode. A path as
+        // written, or else a bookmarked or recent file's name, or the start of
+        // one Tab would complete.
         "view" | "edit" => {
             if args.is_empty() {
                 state.push_out(format!("{cmd}: usage: {cmd} <file>"), OutType::StdErr);
                 return;
             }
             let (home, arg) = path_arg(state, args);
-            let target = path_from_args(home.as_deref(), state.cwd(), &state.dir_bookmarks, &arg);
+            let mut target = path_from_args(home.as_deref(), state.cwd(), &[], &arg);
+
+            if !target.is_file() {
+                match find_file(home.as_deref(), state.cwd(), state.saved_files(), args) {
+                    Ok(Some(found)) => target = found,
+                    Ok(None) => {}
+                    Err(e) => {
+                        state.push_out(format!("{cmd}: {e}"), OutType::StdErr);
+                        return;
+                    }
+                }
+            }
+
             if !target.is_file() {
                 state.push_out(
                     format!("{cmd}: {}: no such file", target.display()),
@@ -221,9 +235,8 @@ pub fn handle_cmd(state: &mut State, cmd: &str, input: &str, args: &str, ctx: &e
                 // Numbered as the Bookmarks panel shows them, in its sort order.
                 "bm" => match rest.parse::<usize>() {
                     Ok(idx) => {
-                        if let Some(i) = state.bookmark_at(idx) {
-                            let path = state.dir_bookmarks.remove(i);
-                            state.refresh_bookmarks_filter();
+                        let entry = state.bookmark_at(idx);
+                        if let Some(path) = entry.and_then(|e| state.remove_bookmark(e)) {
                             state.push_out(
                                 format!("Deleted bookmark: {}", path.display()),
                                 OutType::StdOut,
@@ -235,7 +248,7 @@ pub fn handle_cmd(state: &mut State, cmd: &str, input: &str, args: &str, ctx: &e
                                 );
                             }
                         } else {
-                            let len = state.dir_bookmarks.len();
+                            let len = state.ui.bookmarks_sorted.len();
                             state.push_out(
                                 format!("del bm: no bookmark at index {idx} (have {len})"),
                                 OutType::StdErr,
@@ -296,18 +309,27 @@ pub fn handle_cmd(state: &mut State, cmd: &str, input: &str, args: &str, ctx: &e
 
         "bm" => {
             // As for `del bm`, a number is the one the Bookmarks panel shows.
-            let resolved = if let Ok(idx) = args.parse::<usize>() {
-                state
-                    .bookmark_at(idx)
-                    .map(|i| state.dir_bookmarks[i].clone())
+            // Letters try the folders first.
+            let mut dir = None;
+            let mut file = None;
+            if let Ok(idx) = args.parse::<usize>() {
+                match state.bookmark_at(idx) {
+                    Some(SavedEntry::Dir(i)) => dir = state.dir_bookmarks.get(i).cloned(),
+                    Some(SavedEntry::File(i)) => file = state.file_bookmarks.get(i).cloned(),
+                    None => {}
+                }
             } else if !args.is_empty() {
-                find_bookmark(&state.dir_bookmarks, args)
-            } else {
-                None
-            };
-            match resolved {
-                Some(target) => state.change_saved_dir(target, DirList::Bookmarks),
-                None => state.push_out(
+                dir = find_bookmark(&state.dir_bookmarks, args);
+                file = find_bookmark(&state.file_bookmarks, args);
+            }
+
+            match (dir, file) {
+                (Some(dir), _) => state.change_saved_dir(dir, DirList::Bookmarks),
+                (None, Some(file)) => {
+                    ui::open_saved_file(state, file, DirList::Bookmarks);
+                    ctx.request_repaint();
+                }
+                (None, None) => state.push_out(
                     format!("bm: no matching bookmark for `{args}`"),
                     OutType::StdErr,
                 ),

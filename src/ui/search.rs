@@ -21,7 +21,7 @@ use crate::{
     deep_search,
     deep_search::{DeepSearch, MAX_MATCHES, Row},
     path_color, render_with_tilde,
-    state::State,
+    state::{Bookmarks, State},
     ui,
     ui::{
         dirs, dirs::BOOKMARKED_TEXT, file_browser, file_browser::RowAction, global_search::Listed,
@@ -53,10 +53,10 @@ const DEEP_SEARCH_DELAY: f64 = 0.3;
 /// The Files list while a Deep search is set: a status line, then each file
 /// (or in file-name mode, folder) found, by its path relative to the
 /// searched dir. In file-name mode the matches in its name are highlighted,
-/// and folders are marked and colored as in the listing, on pale green when
-/// they're among `bookmarks` (see [dirs::bookmarked_fill]); otherwise it
-/// shows how many lines matched, and those lines follow it, numbered, with
-/// the matches highlighted. `name_filter` (the panel's Search box) narrows
+/// and folders are marked and colored as in the listing; otherwise it shows
+/// how many lines matched, and those lines follow it, numbered, with
+/// the matches highlighted. Files and folders among `bookmarks` are on pale
+/// green (see [dirs::bookmarked_fill]). `name_filter` (the panel's Search box) narrows
 /// the results by that path. Clicking a row selects its file or folder (with
 /// Ctrl and Shift, several of them); double-clicking opens the file or goes
 /// into the folder, and middle-clicking a folder opens it in a new tab;
@@ -71,7 +71,7 @@ pub fn deep_search_results(
     name_filter: &str,
     selected: &HashSet<PathBuf>,
     listed: &Listed,
-    bookmarks: &[PathBuf],
+    bookmarks: Bookmarks,
     home: Option<&Path>,
     tab_distro: Option<&str>,
     global: bool,
@@ -215,9 +215,8 @@ pub fn deep_search_results(
                     let is_selected = matches!(row, Row::File(_)) && selected.contains(&hit.path);
                     // As in the listing: green unless selected.
                     let bookmarked = matches!(row, Row::File(_))
-                        && hit.is_folder
                         && !is_selected
-                        && bookmarks.contains(&hit.path);
+                        && bookmarks.contains(&hit.path, hit.is_folder);
 
                     let text: WidgetText = match row {
                         Row::File(_) if search.opts.file_names => {

@@ -14,9 +14,9 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use shell::{
     BrowserFile, CompletionSources, DirList, HintCache, HistoryItem, InputHint, NavState, OpenTabs,
-    RecentDir, RemoteTerminal, apply_completion, complete_input, current_branch, dir_missing,
-    get_home, project_root, read_browser_files, remove_missing_recent_dirs, remove_saved_dir,
-    save_data,
+    RecentPath, RemoteTerminal, SavedFiles, apply_completion, complete_input, current_branch,
+    dir_missing, get_home, project_root, read_browser_files, remove_missing_recent_dirs,
+    remove_saved_dir, save_data,
     ssh::{self, ConnectError, ConnectRequest, secrets},
     stale_dir_list, truncate_branch,
 };
@@ -44,7 +44,7 @@ use crate::{
         panes::{PANE_COUNT, Pane, PanelVis},
         path_panel::{PathPanel, PathWindow},
     },
-    viewer::{FileViewers, ImagePreview},
+    viewer::{FileViewers, ImagePreview, can_view},
     wsl::{self, Here},
 };
 
@@ -112,13 +112,15 @@ pub struct StateUi {
     /// panel shows for it, which `bm <n>` and `del bm <n>` take. Re-derived
     /// with `bookmarks_filter`.
     pub bookmarks_sorted: Vec<BookmarkRow>,
-    /// Indices into the corresponding source list (`recent_dirs`, `history`;
-    /// for bookmarks, `bookmarks_sorted`) that match the current search.
+    /// Indices into the corresponding source list (`history`; for bookmarks,
+    /// `bookmarks_sorted`) that match the current search.
     /// Re-derived whenever the search text or the source list changes via the
     /// `refresh_*_filter` helpers, so the render loop can just iterate these
     /// indices without re-running the filter every frame.
     pub bookmarks_filter: Vec<usize>,
-    pub recent_dirs_filter: Vec<usize>,
+    /// The Recent dirs panel's rows, newest first: `recent_dirs` and
+    /// `recent_files` entries.
+    pub recent_dirs_filter: Vec<SavedEntry>,
     pub history_filter: Vec<usize>,
     /// History indices restricted to the active tab's cwd. Refreshed on
     /// cwd changes, tab switches, and new history entries.
@@ -139,9 +141,9 @@ pub struct StateUi {
     pub nav_back: Vec<Vec<PathBuf>>,
     pub nav_forward: Vec<Vec<PathBuf>>,
 
-    /// A Recent dirs / Bookmarks entry found to no longer exist when a cd to
-    /// it failed, and the list it's in. While set, a popup asks whether to
-    /// remove it (see [State::change_saved_dir]).
+    /// A Recent dirs / Bookmarks entry, a dir or a file, found to no longer
+    /// exist when it was picked, and the list it's in. While set, a popup asks
+    /// whether to remove it (see [State::change_saved_dir]).
     pub stale_dir: Option<(PathBuf, DirList)>,
 
     /// Files-panel listing filters, toggled independently by the buttons
@@ -458,6 +460,51 @@ pub enum DirType {
     Other,
 }
 
+/// Most recent files kept. The state file, which they're in, is rewritten on
+/// every command.
+const MAX_RECENT_FILES: usize = 500;
+
+/// A Bookmarks or Recent dirs row: an index into the dirs or the files that
+/// panel lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedEntry {
+    Dir(usize),
+    File(usize),
+}
+
+/// The bookmarked folders and files.
+#[derive(Clone, Copy)]
+pub struct Bookmarks<'a> {
+    pub dirs: &'a [PathBuf],
+    pub files: &'a [PathBuf],
+}
+
+impl<'a> Bookmarks<'a> {
+    pub fn contains(&self, path: &Path, is_folder: bool) -> bool {
+        let list = if is_folder { self.dirs } else { self.files };
+
+        list.iter().any(|p| p == path)
+    }
+
+    /// Folders, then files, each oldest first.
+    pub fn entries(self) -> impl Iterator<Item = (SavedEntry, &'a Path)> {
+        let dirs = self.dirs.iter().enumerate();
+        let files = self.files.iter().enumerate();
+
+        dirs.map(|(i, p)| (SavedEntry::Dir(i), p.as_path()))
+            .chain(files.map(|(i, p)| (SavedEntry::File(i), p.as_path())))
+    }
+
+    pub fn path(self, entry: SavedEntry) -> Option<&'a Path> {
+        let path = match entry {
+            SavedEntry::Dir(i) => self.dirs.get(i),
+            SavedEntry::File(i) => self.files.get(i),
+        };
+
+        path.map(PathBuf::as_path)
+    }
+}
+
 pub struct State {
     pub ui: StateUi,
     /// Cached.
@@ -475,7 +522,12 @@ pub struct State {
     /// Bookmark categories saved with the GUI settings. Missing entries are Other.
     pub bookmark_types: HashMap<PathBuf, DirType>,
     /// Paths we've execute commands from. Works in a similar way to bookmarks.
-    pub recent_dirs: Vec<RecentDir>,
+    pub recent_dirs: Vec<RecentPath>,
+    /// Files the user bookmarked, which `view` and `edit` find by name.
+    pub file_bookmarks: Vec<PathBuf>,
+    /// Files opened in the viewer or from the Files panel, most recent last.
+    /// `view` and `edit` find these too.
+    pub recent_files: Vec<RecentPath>,
     pub remote_terminals: Vec<RemoteTerminal>,
     /// Git clone roots in search order, shared with the CLI.
     pub clone_roots: Vec<String>,
@@ -573,7 +625,7 @@ pub struct State {
     /// since (e.g. by the CLI's Ctrl+B); the panel skips the first and puts
     /// the second last.
     pub bookmark_order: Vec<PathBuf>,
-    /// Bookmarks the GUI has navigated to, most recent last, for
+    /// Bookmarks the GUI has navigated to or opened, most recent last, for
     /// [BookmarkSort::Recent]. Persisted with the GUI settings (see [prefs]).
     pub bookmark_visits: Vec<PathBuf>,
     /// Whether each Cmd history row shows the "In <dir>" button that re-runs
@@ -608,6 +660,8 @@ impl Default for State {
             dir_bookmarks: Vec::new(),
             bookmark_types: HashMap::new(),
             recent_dirs: Vec::new(),
+            file_bookmarks: Vec::new(),
+            recent_files: Vec::new(),
             remote_terminals: Vec::new(),
             clone_roots: Vec::new(),
             rust_target_roots: Vec::new(),
@@ -1532,18 +1586,24 @@ impl State {
         self.zip_job = Some(ZipJob::extract(path, ctx.clone()));
     }
 
-    /// Once a compress or extract has finished: report a failure, or re-read
-    /// the listing and select what it made. As in Explorer, a new archive is
-    /// then renamed in place, if the Files panel still has the keyboard.
-    /// Called every frame.
+    /// Once a compress or extract has finished: report a failure (unless
+    /// aborted), or re-read the listing and select what it made. As in
+    /// Explorer, a new archive is then renamed in place, if the Files panel
+    /// still has the keyboard. Called every frame.
     pub fn pump_zip_job(&mut self) {
         let Some(result) = self.zip_job.as_mut().and_then(ZipJob::try_finish) else {
             return;
         };
-        let extracting = self.zip_job.take().unwrap().extracting;
+        let job = self.zip_job.take().unwrap();
+        let extracting = job.extracting;
 
         let path = match result {
             Ok(path) => path,
+            Err(_) if job.aborted() => {
+                // The partial archive or folder may have been listed.
+                self.refresh_browser_files();
+                return;
+            }
             Err(e) => {
                 let cmd = if extracting { "unzip" } else { "zip" };
                 self.push_out(format!("{cmd}: {e}"), OutType::StdErr);
@@ -1596,6 +1656,8 @@ impl State {
         let ours = save_data::Ours {
             bookmarks: &mut self.dir_bookmarks,
             recent_dirs: &mut self.recent_dirs,
+            file_bookmarks: &mut self.file_bookmarks,
+            recent_files: &mut self.recent_files,
             history: &mut self.history,
             remote_terminals: &mut self.remote_terminals,
             clone_roots: &mut self.clone_roots,
@@ -1622,6 +1684,8 @@ impl State {
         let ours = save_data::Ours {
             bookmarks: &mut self.dir_bookmarks,
             recent_dirs: &mut self.recent_dirs,
+            file_bookmarks: &mut self.file_bookmarks,
+            recent_files: &mut self.recent_files,
             history: &mut self.history,
             remote_terminals: &mut self.remote_terminals,
             clone_roots: &mut self.clone_roots,
@@ -1722,6 +1786,8 @@ impl State {
             dir_bookmarks: loaded.bookmarks,
             bookmark_types: HashMap::new(),
             recent_dirs: loaded.recent_dirs,
+            file_bookmarks: loaded.file_bookmarks,
+            recent_files: loaded.recent_files,
             remote_terminals: loaded.remote_terminals,
             clone_roots: loaded.clone_roots,
             rust_target_roots: loaded.rust_target_roots,
@@ -2033,10 +2099,15 @@ impl State {
     pub fn refresh_bookmarks_filter(&mut self) {
         // A removed bookmark leaves the custom order too, so adding it again
         // puts it last, as for any new one.
-        let bookmarks = &self.dir_bookmarks;
-        self.bookmark_order.retain(|p| bookmarks.contains(p));
-        self.bookmark_visits.retain(|p| bookmarks.contains(p));
-        self.bookmark_types.retain(|p, _| bookmarks.contains(p));
+        let bookmarks = Bookmarks {
+            dirs: &self.dir_bookmarks,
+            files: &self.file_bookmarks,
+        };
+        let listed = |p: &Path| bookmarks.contains(p, true) || bookmarks.contains(p, false);
+        self.bookmark_order.retain(|p| listed(p));
+        self.bookmark_visits.retain(|p| listed(p));
+        self.bookmark_types
+            .retain(|p, _| bookmarks.contains(p, true));
 
         self.ui.bookmarks_sorted = ui::dirs::sort_bookmarks(
             bookmarks,
@@ -2053,8 +2124,9 @@ impl State {
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                let path = bookmarks[r.item].display().to_string();
-                needle.is_empty() || path.to_lowercase().contains(&needle)
+                bookmarks
+                    .path(r.item)
+                    .is_some_and(|p| path_contains(p, &needle))
             })
             .map(|(pos, _)| pos)
             .collect();
@@ -2064,21 +2136,37 @@ impl State {
         self.bookmark_types.get(path).copied().unwrap_or_default()
     }
 
-    /// The `dir_bookmarks` index of the bookmark the Bookmarks panel shows as
-    /// number `n`.
-    pub fn bookmark_at(&self, n: usize) -> Option<usize> {
+    /// The bookmark the Bookmarks panel shows as number `n`.
+    pub fn bookmark_at(&self, n: usize) -> Option<SavedEntry> {
         self.ui.bookmarks_sorted.get(n).map(|r| r.item)
     }
 
-    /// Mark `dir` as the most recently visited bookmark, if it's one.
-    fn record_bookmark_visit(&mut self, dir: &Path) {
-        if !self.dir_bookmarks.iter().any(|p| p == dir) {
+    /// Mark `path` as the most recently visited bookmark, if it's one.
+    fn record_bookmark_visit(&mut self, path: &Path) {
+        if !self.bookmarks().entries().any(|(_, p)| p == path) {
             return;
         }
 
-        self.bookmark_visits.retain(|p| p != dir);
-        self.bookmark_visits.push(dir.to_path_buf());
+        self.bookmark_visits.retain(|p| p != path);
+        self.bookmark_visits.push(path.to_path_buf());
         self.refresh_bookmarks_filter();
+    }
+
+    /// Remove a bookmark, returning its path. Not saved.
+    pub fn remove_bookmark(&mut self, entry: SavedEntry) -> Option<PathBuf> {
+        let (list, i) = match entry {
+            SavedEntry::Dir(i) => (&mut self.dir_bookmarks, i),
+            SavedEntry::File(i) => (&mut self.file_bookmarks, i),
+        };
+        if i >= list.len() {
+            return None;
+        }
+
+        let path = list.remove(i);
+        self.clear_input_hint();
+        self.refresh_bookmarks_filter();
+
+        Some(path)
     }
 
     /// Order the Bookmarks panel by `sort`.
@@ -2094,7 +2182,8 @@ impl State {
             .ui
             .bookmarks_sorted
             .iter()
-            .map(|r| self.dir_bookmarks[r.item].clone())
+            .filter_map(|r| self.bookmarks().path(r.item))
+            .map(Path::to_path_buf)
             .collect();
         if from >= order.len() || to >= order.len() || from == to {
             return;
@@ -2108,23 +2197,21 @@ impl State {
         let _ = self.save();
     }
 
+    /// List the recent dirs and files that match the search, newest first.
     pub fn refresh_recent_dirs_filter(&mut self) {
         let needle = self.ui.recent_dirs_search.to_lowercase();
 
-        self.ui.recent_dirs_filter = self
-            .recent_dirs
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                needle.is_empty()
-                    || r.path
-                        .display()
-                        .to_string()
-                        .to_lowercase()
-                        .contains(&needle)
-            })
-            .map(|(i, _)| i)
+        let dirs = self.recent_dirs.iter().enumerate();
+        let files = self.recent_files.iter().enumerate();
+        let mut rows: Vec<_> = dirs
+            .map(|(i, r)| (SavedEntry::Dir(i), r))
+            .chain(files.map(|(i, r)| (SavedEntry::File(i), r)))
+            .filter(|(_, r)| path_contains(&r.path, &needle))
             .collect();
+
+        // On a tie, a file goes above the dir it was opened in.
+        rows.sort_by_key(|(_, r)| r.dt);
+        self.ui.recent_dirs_filter = rows.into_iter().rev().map(|(entry, _)| entry).collect();
     }
 
     /// Move `dir` to the top of Recent dirs, adding it if it isn't there yet.
@@ -2132,7 +2219,7 @@ impl State {
     /// [Self::touch_recent_dir]. Not saved.
     pub fn record_recent_dir(&mut self, dir: &Path) {
         self.recent_dirs.retain(|r| r.path != dir);
-        self.recent_dirs.push(RecentDir {
+        self.recent_dirs.push(RecentPath {
             path: dir.to_path_buf(),
             dt: Timestamp::now(),
         });
@@ -2147,6 +2234,56 @@ impl State {
     pub fn touch_recent_dir(&mut self, dir: &Path) {
         self.record_recent_dir(dir);
         let _ = self.save();
+    }
+
+    /// Move `file` to the top of the recent files, as it's opened. Not saved.
+    fn record_recent_file(&mut self, file: PathBuf) {
+        self.recent_files.retain(|r| r.path != file);
+        self.record_bookmark_visit(&file);
+        self.recent_files.push(RecentPath {
+            path: file,
+            dt: Timestamp::now(),
+        });
+
+        let extra = self.recent_files.len().saturating_sub(MAX_RECENT_FILES);
+        self.recent_files.drain(..extra);
+
+        self.clear_input_hint();
+        self.refresh_recent_dirs_filter();
+    }
+
+    /// [Self::record_recent_file] and save, for a file opened from the Files
+    /// panel in another program. Not for a program itself: it's run, not
+    /// opened.
+    pub fn touch_recent_file(&mut self, file: &Path) {
+        if files::is_executable_path(file) && !can_view(file) {
+            return;
+        }
+
+        self.record_recent_file(file.to_path_buf());
+        let _ = self.save();
+    }
+
+    /// Show the file viewer window, and take in what was done there: files
+    /// opened, and bookmarks toggled.
+    pub fn show_file_viewers(&mut self, ctx: &egui::Context) {
+        self.file_viewers.show(ctx);
+
+        let (opened, toggled) = self.file_viewers.take_changes();
+        if !opened.is_empty() {
+            for file in opened {
+                self.record_recent_file(file);
+            }
+            let _ = self.save();
+        }
+        for file in toggled {
+            let msg = self.toggle_file_bookmark(file.clone());
+            self.push_out(msg, OutType::StdOut);
+            // Bookmarking the file you're viewing counts as a visit.
+            self.record_bookmark_visit(&file);
+        }
+
+        self.file_viewers.set_bookmarks(ctx, &self.file_bookmarks);
     }
 
     /// Re-assign the history panels' command colors after `history`
@@ -2197,6 +2334,39 @@ impl State {
         msg
     }
 
+    /// [Self::toggle_bookmark], for a file.
+    pub fn toggle_file_bookmark(&mut self, file: PathBuf) -> String {
+        let msg = if let Some(pos) = self.file_bookmarks.iter().position(|p| p == &file) {
+            self.file_bookmarks.remove(pos);
+            format!("Removed bookmark: {}", file.display())
+        } else {
+            let msg = format!("Added a bookmark: {}", file.display());
+            self.file_bookmarks.push(file);
+            msg
+        };
+
+        self.clear_input_hint();
+        let _ = self.save();
+        self.refresh_bookmarks_filter();
+
+        msg
+    }
+
+    pub fn bookmarks(&self) -> Bookmarks<'_> {
+        Bookmarks {
+            dirs: &self.dir_bookmarks,
+            files: &self.file_bookmarks,
+        }
+    }
+
+    /// What `view` and `edit` find by name.
+    pub fn saved_files(&self) -> SavedFiles<'_> {
+        SavedFiles {
+            bookmarks: &self.file_bookmarks,
+            recent: &self.recent_files,
+        }
+    }
+
     /// Walk the global history (all directories) for the active tab's input
     /// row. `up = true` moves to an older entry; `up = false` to a newer one.
     /// Delegates to [NavState::step_his] for the shared logic.
@@ -2227,7 +2397,7 @@ impl State {
 
     /// The Bookmarks and Recent dirs in `here`'s distro: in WSL, a Windows
     /// dir isn't one to suggest, or for `cd` to guess.
-    pub fn saved_dirs_in(&self, here: &Here) -> (Vec<PathBuf>, Vec<RecentDir>) {
+    pub fn saved_dirs_in(&self, here: &Here) -> (Vec<PathBuf>, Vec<RecentPath>) {
         let ours =
             |p: &Path| wsl::split(p).is_some_and(|(d, _)| d.eq_ignore_ascii_case(&here.distro));
         let bookmarks = self
@@ -2240,7 +2410,7 @@ impl State {
             .recent_dirs
             .iter()
             .filter(|r| ours(&r.path))
-            .map(|r| RecentDir {
+            .map(|r| RecentPath {
                 path: r.path.clone(),
                 dt: r.dt,
             })
@@ -2274,6 +2444,7 @@ impl State {
             home: lists.home.as_deref(),
             bookmarks,
             recent_dirs,
+            files: Some(self.saved_files()),
             clone_roots: &self.clone_roots,
             history: &self.history,
             remote: self.is_remote(),
@@ -2381,7 +2552,12 @@ impl State {
         .and_then(|line| {
             let display = match line.strip_prefix(live.as_str()) {
                 Some(rest) => rest.to_owned(),
-                None => format!(" → {}", line.strip_prefix("cd ")?.trim_start()),
+                None => {
+                    let arg = ["cd ", "view ", "edit "]
+                        .iter()
+                        .find_map(|cmd| line.strip_prefix(cmd))?;
+                    format!(" → {}", arg.trim_start())
+                }
             };
             (!display.is_empty()).then_some(InputHint { display, line })
         });
@@ -2548,6 +2724,18 @@ impl State {
         }
     }
 
+    /// Whether `file`, picked from `from` (a Recent dirs or Bookmarks row), no
+    /// longer exists. If so, offers to remove it from its list, as
+    /// [Self::change_saved_dir] does.
+    pub fn saved_file_missing(&mut self, file: &Path, from: DirList) -> bool {
+        let list = stale_dir_list(file, from, &self.file_bookmarks, &self.recent_files);
+        if let Some(list) = list {
+            self.ui.stale_dir = Some((file.to_path_buf(), list));
+        }
+
+        list.is_some()
+    }
+
     /// The stale-dir popup's Remove button: drop `stale_dir` from its list.
     pub fn remove_stale_dir(&mut self) {
         if let Some((path, list)) = self.ui.stale_dir.take() {
@@ -2555,12 +2743,16 @@ impl State {
         }
     }
 
-    /// Remove `path` from `list` (the dir itself is untouched), report it in
-    /// the output pane, and save.
+    /// Remove `path`, a dir or file, from `list` (nothing on disk is touched),
+    /// report it in the output pane, and save.
     pub fn remove_from_dir_list(&mut self, path: &Path, list: DirList) {
-        if !remove_saved_dir(list, path, &mut self.dir_bookmarks, &mut self.recent_dirs) {
+        let dir = remove_saved_dir(list, path, &mut self.dir_bookmarks, &mut self.recent_dirs);
+        let file = remove_saved_dir(list, path, &mut self.file_bookmarks, &mut self.recent_files);
+        if !dir && !file {
             return;
         }
+
+        self.clear_input_hint();
         self.refresh_bookmarks_filter();
         self.refresh_recent_dirs_filter();
         let shown = crate::render_with_tilde(path, self.home.as_deref());
@@ -2571,33 +2763,34 @@ impl State {
         self.save_or_warn();
     }
 
-    /// The Bookmarks / Recent dirs "Cleanup" button: drop every dir in
-    /// `list` that's gone from disk (see [dir_missing]), listing them in the
-    /// output pane.
-    pub fn cleanup_missing_dirs(&mut self, list: DirList) {
-        let removed = match list {
-            DirList::RecentDirs => remove_missing_recent_dirs(&mut self.recent_dirs),
-            DirList::Bookmarks => self
-                .dir_bookmarks
-                .extract_if(.., |p| dir_missing(p))
+    /// The Bookmarks / Recent dirs "Cleanup" button: drop every dir and file
+    /// in `list` that's gone from disk (see [dir_missing]), listing them in
+    /// the output pane.
+    pub fn cleanup_missing(&mut self, list: DirList) {
+        let removed: Vec<PathBuf> = match list {
+            DirList::RecentDirs => {
+                let mut removed = remove_missing_recent_dirs(&mut self.recent_dirs);
+                removed.extend(remove_missing_recent_dirs(&mut self.recent_files));
+                removed
+            }
+            DirList::Bookmarks => [&mut self.dir_bookmarks, &mut self.file_bookmarks]
+                .into_iter()
+                .flat_map(|paths| paths.extract_if(.., |p| dir_missing(p)))
                 .collect(),
         };
         if removed.is_empty() {
             self.push_out(
-                format!("No missing directories in {}", list.name()),
+                format!("Nothing missing in {}", list.name()),
                 OutType::StdOut,
             );
             return;
         }
+
+        self.clear_input_hint();
         self.refresh_bookmarks_filter();
         self.refresh_recent_dirs_filter();
 
-        let noun = if removed.len() == 1 { "dir" } else { "dirs" };
-        let mut msg = format!(
-            "Removed {} missing {noun} from {}:",
-            removed.len(),
-            list.name()
-        );
+        let mut msg = format!("Removed {} missing from {}:", removed.len(), list.name());
         for path in &removed {
             msg.push_str("\n  ");
             msg.push_str(&crate::render_with_tilde(path, self.home.as_deref()));
@@ -3322,7 +3515,7 @@ fn parse_remote_spec(spec: &str) -> (String, u16, String) {
 struct CompletionLists {
     home: Option<PathBuf>,
     here: Option<Here>,
-    saved: Option<(Vec<PathBuf>, Vec<RecentDir>)>,
+    saved: Option<(Vec<PathBuf>, Vec<RecentPath>)>,
 }
 
 /// `line`, a completion of `typed` in WSL `here`, if it stays in the
@@ -3360,6 +3553,12 @@ fn tab_branch(dir: &Path) -> Option<String> {
     }
 
     Some(branch)
+}
+
+/// Whether `path` contains `needle`, which is lowercase, ignoring case. An
+/// empty one is in every path.
+fn path_contains(path: &Path, needle: &str) -> bool {
+    needle.is_empty() || path.display().to_string().to_lowercase().contains(needle)
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {

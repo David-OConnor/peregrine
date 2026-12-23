@@ -13,7 +13,7 @@ use std::{
     ffi::OsStr,
     fs::{self, File},
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
         mpsc::{self, Receiver, TryRecvError},
@@ -178,6 +178,12 @@ pub(crate) struct Inner {
     /// directly so the Files panel, links clicked in the viewer and go to
     /// definition share one path.
     pub(crate) to_open: Vec<Open>,
+    /// Files opened since [FileViewers::take_changes], for the recent files.
+    opened: Vec<PathBuf>,
+    /// Likewise, files whose bookmark button was clicked.
+    pub(crate) toggled: Vec<PathBuf>,
+    /// The bookmarked files, for the toolbar's button.
+    pub(crate) bookmarks: Vec<PathBuf>,
     /// The language servers of the tabs in edit mode.
     pub(crate) servers: lsp::Servers,
     /// Where the window opened. Fixed while it's open: egui moves a window
@@ -208,6 +214,9 @@ pub(crate) struct Doc {
     /// give each tab its own.
     pub(crate) id: Id,
     pub(crate) path: PathBuf,
+    /// `path` as the Files panel lists it (see [listed_path]): what bookmarks
+    /// and recent files go by.
+    pub(crate) listed: PathBuf,
     pub(crate) kind: Kind,
     /// The file's contents, or why they couldn't be read.
     pub(crate) content: Result<Content, String>,
@@ -295,10 +304,11 @@ pub(crate) struct Zoom {
 }
 
 impl Doc {
-    fn new(ctx: &Context, id: Id, path: PathBuf, kind: Kind) -> Self {
+    fn new(ctx: &Context, id: Id, path: PathBuf, listed: PathBuf, kind: Kind) -> Self {
         let mut doc = Self {
             id,
             path,
+            listed,
             kind,
             content: Ok(Content::Loading),
             truncated: None,
@@ -411,6 +421,8 @@ impl Doc {
         if path == self.path {
             return;
         }
+        self.listed
+            .set_file_name(path.file_name().unwrap_or_default());
         self.path = path;
         self.zoom = Zoom::default();
         self.notice = None;
@@ -753,6 +765,30 @@ impl FileViewers {
         });
     }
 
+    /// The files opened, and those whose bookmark button was clicked, since
+    /// the last call.
+    pub fn take_changes(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut inner = self.lock();
+
+        (
+            std::mem::take(&mut inner.opened),
+            std::mem::take(&mut inner.toggled),
+        )
+    }
+
+    /// Set which files the toolbar shows as bookmarked. Call every pass.
+    pub fn set_bookmarks(&self, ctx: &Context, bookmarks: &[PathBuf]) {
+        let mut inner = self.lock();
+        if inner.bookmarks == bookmarks {
+            return;
+        }
+
+        inner.bookmarks = bookmarks.to_vec();
+        if !inner.docs.is_empty() {
+            ctx.request_repaint_of(window_id());
+        }
+    }
+
     /// The language server settings, for the Settings window and saving.
     pub fn lsp_settings(&self) -> LspSettings {
         self.lock().servers.settings().clone()
@@ -836,11 +872,22 @@ impl Inner {
     }
 
     pub(crate) fn open_now(&mut self, ctx: &Context, open: Open) {
-        let Open { path, edit, jump } = open;
-        let kind = Kind::of(&path);
+        let Open {
+            path: given,
+            edit,
+            jump,
+        } = open;
+        let kind = Kind::of(&given);
         // Compare canonical paths so `./README.md` and `docs/../README.md`
         // find the same tab.
-        let path = fs::canonicalize(&path).map(strip_verbatim).unwrap_or(path);
+        let path = fs::canonicalize(&given)
+            .map(strip_verbatim)
+            .unwrap_or_else(|_| given.clone());
+        let listed = listed_path(&given, &path);
+        if path.is_file() {
+            self.opened.push(listed.clone());
+        }
+
         if self.docs.is_empty() {
             self.opened_at = self.placement.map(|p| p.on_screen(ctx));
         } else {
@@ -865,7 +912,7 @@ impl Inner {
         }
         let id = Id::new(("file_viewer_tab", self.next_id));
         self.next_id += 1;
-        let mut doc = Doc::new(ctx, id, path, kind);
+        let mut doc = Doc::new(ctx, id, path, listed, kind);
         if edit && doc.can_edit() {
             doc.start_editing(ctx);
         }
@@ -900,6 +947,24 @@ pub(crate) fn open_link(doc: &mut Doc, path: PathBuf, to_open: &mut Vec<Open>, c
     } else if let Err(e) = open_with_default_app(&path) {
         doc.notice = Some(format!("Couldn't open {}: {e}", path.display()));
     }
+}
+
+/// The file opened as `given`, as the Files panel lists it: its canonical
+/// path `real`, which has its name's true case, unless `given` goes through a
+/// link or a mapped drive.
+fn listed_path(given: &Path, real: &Path) -> PathBuf {
+    let climbs = given.components().any(|c| c == Component::ParentDir);
+    if !given.is_absolute() || climbs {
+        return real.to_path_buf();
+    }
+
+    let given: PathBuf = given.components().collect();
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    if lower(&given) == lower(real) {
+        return real.to_path_buf();
+    }
+
+    given
 }
 
 /// `fs::canonicalize` on Windows returns `\\?\C:\...` paths, which display
