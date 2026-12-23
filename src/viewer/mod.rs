@@ -871,6 +871,16 @@ impl Inner {
             .unwrap_or(0);
     }
 
+    /// Put the tabs in `order`, by their current indices, with the one now at
+    /// `front` in front.
+    pub(crate) fn reorder(&mut self, order: &[usize], front: usize) {
+        let ids: Vec<Id> = order.iter().map(|&i| self.docs[i].id).collect();
+        let position = |id: Id| ids.iter().position(|&other| other == id);
+
+        self.active = position(self.docs[front].id).unwrap_or(0);
+        self.docs.sort_by_key(|d| position(d.id));
+    }
+
     pub(crate) fn open_now(&mut self, ctx: &Context, open: Open) {
         let Open {
             path: given,

@@ -5,9 +5,9 @@
 use std::{path::Path, sync::Arc, time::Instant};
 
 use egui::{
-    Atom, Button, CentralPanel, Color32, Context, DragValue, Frame, Id, Key, Margin, Modal,
-    Modifiers, Panel, Rect, RichText, ScrollArea, Sense, Shape, TextEdit, TextStyle, Ui, UiBuilder,
-    Vec2, ViewportBuilder, ViewportCommand, ViewportId,
+    Atom, Button, CentralPanel, Color32, Context, CursorIcon, DragValue, Frame, Id, Key, Margin,
+    Modal, Modifiers, Panel, PointerButton, Rect, Response, RichText, ScrollArea, Sense, Shape,
+    Stroke, TextEdit, TextStyle, Ui, UiBuilder, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
     emath::GuiRounding,
     os::OperatingSystem,
     pos2, scroll_area,
@@ -24,6 +24,7 @@ use crate::{
         DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE, dirs, line_edit, scale_panel_fonts,
         scratchpad,
         tab_keys::{self, TabAction},
+        tabs::{TAB_ACTIVE_FILL, TAB_DROP_MARKER_WIDTH},
         zoom,
     },
     viewer::{
@@ -304,6 +305,11 @@ impl Inner {
                 }
                 doc.request(&ctx, Action::Close);
             }
+            Some(TabClick::Move { order, front }) => {
+                self.reorder(&order, front);
+                // The strip was drawn in the old order.
+                ctx.request_repaint();
+            }
             None => {}
         }
         self.drop_closed();
@@ -560,10 +566,16 @@ fn confirm_unsaved(
     }
 }
 
-/// What was clicked in the tab strip.
+/// What was clicked, or dragged, in the tab strip.
 enum TabClick {
     Select(usize),
     Close(usize),
+    /// A tab was dropped: the new order of `docs`, by index, and the one to
+    /// bring to the front.
+    Move {
+        order: Vec<usize>,
+        front: usize,
+    },
 }
 
 /// Each folder with files open, and the indices into `docs` of its files.
@@ -609,7 +621,7 @@ fn tab_bar(ui: &mut Ui, docs: &[Doc], active: usize) -> Option<TabClick> {
     let mut clicked = None;
     if grouped(&folders) {
         ui.horizontal_wrapped(|ui| {
-            clicked = folder_tabs(ui, docs, &folders, active).map(TabClick::Select);
+            clicked = folder_tabs(ui, docs, &folders, active);
         });
     }
     let row = file_row(docs, active);
@@ -620,15 +632,18 @@ fn tab_bar(ui: &mut Ui, docs: &[Doc], active: usize) -> Option<TabClick> {
 
 /// A tab per folder, labelled with its name (see [short_names]), plus ` *`
 /// while any of its files has unsaved edits, and showing its path on hover.
-/// Clicking one brings forward its file that was in front last: returns
-/// that file's index.
+/// Clicking one brings forward its file that was in front last; dragging
+/// one moves it, with its files.
 fn folder_tabs(
     ui: &mut Ui,
     docs: &[Doc],
     folders: &[(&Path, Vec<usize>)],
     active: usize,
-) -> Option<usize> {
+) -> Option<TabClick> {
+    let last_front = |files: &[usize]| files.iter().copied().max_by_key(|&i| docs[i].fronted);
+
     let mut clicked = None;
+    let mut tabs = Vec::with_capacity(folders.len());
     let dirs: Vec<&Path> = folders.iter().map(|(dir, _)| *dir).collect();
     for ((dir, files), name) in folders.iter().zip(short_names(&dirs)) {
         let changed = if files.iter().any(|&i| docs[i].dirty()) {
@@ -636,14 +651,24 @@ fn folder_tabs(
         } else {
             ""
         };
-        let tab = Button::selectable(files.contains(&active), format!("📁 {name}{changed}"));
-        if ui
-            .add(tab)
-            .on_hover_text(dir.display().to_string())
-            .clicked()
-        {
-            clicked = files.iter().copied().max_by_key(|&i| docs[i].fronted);
+        let tab = Button::selectable(files.contains(&active), format!("📁 {name}{changed}"))
+            .sense(Sense::click_and_drag());
+        let tab = ui.add(tab).on_hover_text(dir.display().to_string());
+        if tab.clicked() {
+            clicked = last_front(files).map(TabClick::Select);
         }
+        tabs.push(tab);
+    }
+
+    if let Some((from, to)) = drag_tabs(ui, &tabs)
+        && let Some(front) = last_front(&folders[from].1)
+    {
+        let mut moved: Vec<&Vec<usize>> = folders.iter().map(|(_, files)| files).collect();
+        let files = moved.remove(from);
+        moved.insert(to, files);
+
+        let order = moved.into_iter().flatten().copied().collect();
+        clicked = Some(TabClick::Move { order, front });
     }
 
     clicked
@@ -651,10 +676,11 @@ fn folder_tabs(
 
 /// The tabs of `row`, indices into `docs`. Each is labelled with its file's
 /// name (see [short_names]), plus ` *` while it has unsaved edits, and shows
-/// the file's path on hover. Clicking a tab brings it to the front; its
-/// `x`, or middle-clicking it, closes it.
+/// the file's path on hover. Clicking a tab brings it to the front; dragging
+/// it moves it along the row; its `x`, or middle-clicking it, closes it.
 fn file_tabs(ui: &mut Ui, docs: &[Doc], row: &[usize], active: usize) -> Option<TabClick> {
     let mut clicked = None;
+    let mut tabs = Vec::with_capacity(row.len());
     let close_size = Vec2::splat(ui.text_style_height(&TextStyle::Button));
     let close_hover = format!(
         "Close tab ({} or middle click)",
@@ -668,6 +694,7 @@ fn file_tabs(ui: &mut Ui, docs: &[Doc], row: &[usize], active: usize) -> Option<
         // Room for the `x`, which goes over the tab: its click wins.
         let close_id = Id::new(("viewer_tab_close", doc.id));
         let tab = Button::selectable(i == active, (label, Atom::custom(close_id, close_size)))
+            .sense(Sense::click_and_drag())
             .atom_ui(ui);
         let close = tab.rect(close_id);
         let tab = tab.response.on_hover_text(doc.path.display().to_string());
@@ -685,9 +712,65 @@ fn file_tabs(ui: &mut Ui, docs: &[Doc], row: &[usize], active: usize) -> Option<
         {
             clicked = Some(TabClick::Close(i));
         }
+        tabs.push(tab);
+    }
+
+    if let Some((from, to)) = drag_tabs(ui, &tabs) {
+        let mut moved = row.to_vec();
+        let front = moved.remove(from);
+        moved.insert(to, front);
+
+        // The row's tabs trade places among themselves; other folders' stay put.
+        let mut order: Vec<usize> = (0..docs.len()).collect();
+        for (&at, i) in row.iter().zip(moved) {
+            order[at] = i;
+        }
+        clicked = Some(TabClick::Move { order, front });
     }
 
     clicked
+}
+
+/// Dragging along `tabs`, a row that may wrap: marks where the dragged one
+/// would land. Once it's dropped, returns its index, and its new one.
+fn drag_tabs(ui: &Ui, tabs: &[Response]) -> Option<(usize, usize)> {
+    let from = tabs.iter().position(|t| {
+        t.dragged_by(PointerButton::Primary) || t.drag_stopped_by(PointerButton::Primary)
+    })?;
+    let pos = tabs[from].interact_pointer_pos()?;
+
+    // The line of tabs the pointer is nearest, and the gap in it: `slot` is
+    // how many tabs go before.
+    let distance = |t: &Response| (t.rect.center().y - pos.y).abs();
+    let line = tabs
+        .iter()
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))?
+        .rect;
+    let on_line = |t: &Response| t.rect.y_range().contains(line.center().y);
+    let slot = tabs
+        .iter()
+        .filter(|t| t.rect.bottom() < line.center().y || (on_line(t) && t.rect.center().x < pos.x))
+        .count();
+
+    if tabs[from].drag_stopped() {
+        // Taking the tab out first shifts the later slots left.
+        let to = if slot > from { slot - 1 } else { slot };
+        return Some((from, to));
+    }
+
+    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    // Mark where the tab would land, unless that's where it is.
+    if slot != from && slot != from + 1 {
+        let half_gap = ui.spacing().item_spacing.x / 2.;
+        let x = match tabs.get(slot).filter(|t| on_line(t)) {
+            Some(next) => next.rect.left() - half_gap,
+            None => tabs[slot - 1].rect.right() + half_gap,
+        };
+        let stroke = Stroke::new(TAB_DROP_MARKER_WIDTH, TAB_ACTIVE_FILL);
+        ui.painter().vline(x, line.y_range(), stroke);
+    }
+
+    None
 }
 
 /// Each tab's label: the last part of its path, after its parent's where
