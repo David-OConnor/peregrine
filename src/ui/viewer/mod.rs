@@ -2,12 +2,17 @@
 //! toolbar and contents, and the Files panel's image preview. The files and
 //! their state are `crate::viewer`'s.
 
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 use egui::{
-    Atom, Button, CentralPanel, Color32, Context, CursorIcon, DragValue, Frame, Id, Key, Margin,
-    Modal, Modifiers, Panel, PointerButton, Rect, Response, RichText, ScrollArea, Sense, Shape,
-    Stroke, TextEdit, TextStyle, Ui, UiBuilder, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
+    Atom, Button, CentralPanel, Color32, ComboBox, Context, CursorIcon, DragValue, Frame, Id, Key,
+    Margin, Modal, Modifiers, Panel, PointerButton, Rect, Response, RichText, ScrollArea, Sense,
+    Shape, Stroke, TextEdit, TextStyle, Ui, UiBuilder, Vec2, ViewportBuilder, ViewportCommand,
+    ViewportId,
     emath::GuiRounding,
     os::OperatingSystem,
     pos2, scroll_area,
@@ -15,6 +20,8 @@ use egui::{
     vec2,
 };
 use egui_commonmark::CommonMarkCache;
+use jiff::tz::TimeZone;
+use shell::RecentPath;
 
 use crate::{
     files::format_size,
@@ -48,6 +55,9 @@ const MIN_REMEMBERED_SIZE: Vec2 = vec2(500., 400.);
 /// Zoom limits for images, in screen pixels per image pixel.
 const MIN_ZOOM: f32 = 0.02;
 const MAX_ZOOM: f32 = 32.;
+
+/// The most of the Recent menu shown at once, in points; the rest scrolls.
+const RECENT_HEIGHT: f32 = 400.;
 
 impl FileViewers {
     /// Keep the viewer window alive while it has tabs. Call once per pass of
@@ -326,6 +336,8 @@ impl Inner {
             servers,
             font_size,
             bookmarks,
+            recent,
+            opened,
             toggled,
             ..
         } = self;
@@ -387,15 +399,24 @@ impl Inner {
 
         // Panel and scroll state live in context-wide memory, so salt their
         // ids with the tab's: each tab keeps its own scroll position.
-        let bookmarked = bookmarks.contains(&doc.listed);
-        let toggle = Panel::top(Id::new(("viewer_toolbar", id)))
+        let clicked = Panel::top(Id::new(("viewer_toolbar", id)))
             .resizable(false)
-            .show(ui, |ui| toolbar(doc, bookmarked, font_size, ui))
+            .show(ui, |ui| toolbar(doc, bookmarks, recent, font_size, ui))
             .inner;
-        if toggle {
-            toggled.push(doc.listed.clone());
-            // The main window's pass is what toggles it.
-            ctx.request_repaint_of(ViewportId::ROOT);
+        match clicked {
+            Some(ToolbarClick::Bookmark) => {
+                toggled.push(doc.listed.clone());
+                // The main window's pass is what toggles it.
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
+            Some(ToolbarClick::Recent(path)) => {
+                if open_link(doc, path.clone(), to_open, &ctx) {
+                    // No tab opens to record it.
+                    opened.push(path);
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                }
+            }
+            None => {}
         }
 
         let mut margin = Margin::symmetric(16, 8);
@@ -876,14 +897,29 @@ fn show_text(ui: &mut Ui, text: &Arc<str>, doc: &mut Doc) {
     gutter::paint(ui, gutter, &galley, pos, |_| None);
 }
 
-/// Path, notices, and the bookmark / Reload / Open externally buttons, plus
-/// previous / next and zoom controls for an image, or `font_size`'s controls
-/// and the find bar under them for text. Returns whether the bookmark button
-/// was clicked.
-fn toolbar(doc: &mut Doc, bookmarked: bool, font_size: &mut f32, ui: &mut Ui) -> bool {
-    let mut toggle = false;
+/// What was clicked in the toolbar that [toolbar] doesn't handle itself.
+enum ToolbarClick {
+    Bookmark,
+    /// A file picked from the Recent menu.
+    Recent(PathBuf),
+}
+
+/// Path, notices, the Recent menu, and the bookmark / Reload / Open externally
+/// buttons, plus previous / next and zoom controls for an image, or
+/// `font_size`'s controls and the find bar under them for text.
+fn toolbar(
+    doc: &mut Doc,
+    bookmarks: &[PathBuf],
+    recent: &[RecentPath],
+    font_size: &mut f32,
+    ui: &mut Ui,
+) -> Option<ToolbarClick> {
+    let mut clicked = None;
 
     ui.horizontal_wrapped(|ui| {
+        clicked = recent_menu(ui, &doc.listed, bookmarks, recent).map(ToolbarClick::Recent);
+        ui.separator();
+
         if doc.kind != Kind::Image {
             let editing = doc.editor.is_some();
             if ui
@@ -973,7 +1009,10 @@ fn toolbar(doc: &mut Doc, bookmarked: bool, font_size: &mut f32, ui: &mut Ui) ->
             _ if doc.kind != Kind::Image => font_controls(ui, font_size),
             _ => {}
         }
-        toggle = dirs::bookmark_star(ui, "file", bookmarked, false, false).clicked();
+        let bookmarked = bookmarks.contains(&doc.listed);
+        if dirs::bookmark_star(ui, "file", bookmarked, false, false).clicked() {
+            clicked = Some(ToolbarClick::Bookmark);
+        }
         ui.label(RichText::new(doc.path.display().to_string()).weak());
     });
     if doc.kind != Kind::Image {
@@ -1001,7 +1040,59 @@ fn toolbar(doc: &mut Doc, bookmarked: bool, font_size: &mut f32, ui: &mut Ui) ->
         ui.label(RichText::new(notice).color(ui.visuals().error_fg_color));
     }
 
-    toggle
+    clicked
+}
+
+/// A drop-down of the `recent` files other than `current`, newest first, each
+/// with when it was last opened. Bookmarked ones are green. Returns the one
+/// picked.
+fn recent_menu(
+    ui: &mut Ui,
+    current: &Path,
+    bookmarks: &[PathBuf],
+    recent: &[RecentPath],
+) -> Option<PathBuf> {
+    let mut picked = None;
+
+    let menu = ComboBox::from_id_salt("viewer_recent")
+        .selected_text("Recent")
+        .height(RECENT_HEIGHT)
+        .show_ui(ui, |ui| {
+            let files: Vec<_> = recent.iter().rev().filter(|r| r.path != current).collect();
+            if files.is_empty() {
+                ui.weak("No other recent files");
+                return;
+            }
+
+            let dark = ui.visuals().dark_mode;
+            let paths: Vec<&Path> = files.iter().map(|r| r.path.as_path()).collect();
+            for (file, name) in files.iter().zip(short_names(&paths)) {
+                let bookmarked = bookmarks.contains(&file.path);
+                let mut name = RichText::new(name);
+                if bookmarked && !dark {
+                    name = name.color(dirs::BOOKMARKED_TEXT);
+                }
+
+                let opened = file.dt.to_zoned_datetime(TimeZone::system());
+                let opened = opened.strftime("%Y-%m-%d %H:%M");
+                let mut button = Button::selectable(false, name).shortcut_text(opened.to_string());
+                if bookmarked {
+                    button = button
+                        .fill(dirs::bookmarked_fill(dark))
+                        .frame_when_inactive(true);
+                }
+
+                let row = ui
+                    .add(button)
+                    .on_hover_text(file.path.display().to_string());
+                if row.clicked() {
+                    picked = Some(file.path.clone());
+                }
+            }
+        });
+    menu.response.on_hover_text("Reopen a recent file");
+
+    picked
 }
 
 /// − / + buttons for the text's font size, and the size between them, which

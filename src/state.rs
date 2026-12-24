@@ -2283,7 +2283,7 @@ impl State {
             self.record_bookmark_visit(&file);
         }
 
-        self.file_viewers.set_bookmarks(ctx, &self.file_bookmarks);
+        self.file_viewers.set_saved_files(ctx, self.saved_files());
     }
 
     /// Re-assign the history panels' command colors after `history`

@@ -31,6 +31,7 @@ use image::{
     DynamicImage, ImageDecoder, ImageReader, ImageResult, imageops::FilterType,
     metadata::Orientation,
 };
+use shell::{RecentPath, SavedFiles};
 
 use crate::{
     files::open_with_default_app,
@@ -179,11 +180,13 @@ pub(crate) struct Inner {
     /// definition share one path.
     pub(crate) to_open: Vec<Open>,
     /// Files opened since [FileViewers::take_changes], for the recent files.
-    opened: Vec<PathBuf>,
+    pub(crate) opened: Vec<PathBuf>,
     /// Likewise, files whose bookmark button was clicked.
     pub(crate) toggled: Vec<PathBuf>,
-    /// The bookmarked files, for the toolbar's button.
+    /// The bookmarked files, for the toolbar's button and Recent menu.
     pub(crate) bookmarks: Vec<PathBuf>,
+    /// The recent files, most recent last, for the toolbar's Recent menu.
+    pub(crate) recent: Vec<RecentPath>,
     /// The language servers of the tabs in edit mode.
     pub(crate) servers: lsp::Servers,
     /// Where the window opened. Fixed while it's open: egui moves a window
@@ -776,14 +779,21 @@ impl FileViewers {
         )
     }
 
-    /// Set which files the toolbar shows as bookmarked. Call every pass.
-    pub fn set_bookmarks(&self, ctx: &Context, bookmarks: &[PathBuf]) {
+    /// Set the bookmarked and recent files the toolbar shows. Call every pass.
+    pub fn set_saved_files(&self, ctx: &Context, files: SavedFiles) {
         let mut inner = self.lock();
-        if inner.bookmarks == bookmarks {
+        let same_recent = inner.recent.len() == files.recent.len()
+            && inner
+                .recent
+                .iter()
+                .zip(files.recent)
+                .all(|(a, b)| a.dt == b.dt && a.path == b.path);
+        if inner.bookmarks == files.bookmarks && same_recent {
             return;
         }
 
-        inner.bookmarks = bookmarks.to_vec();
+        inner.bookmarks = files.bookmarks.to_vec();
+        inner.recent = files.recent.to_vec();
         if !inner.docs.is_empty() {
             ctx.request_repaint_of(window_id());
         }
@@ -940,12 +950,17 @@ impl Inner {
     }
 }
 
-/// Open `path`, a local file linked from `doc`: in a tab of its own if
-/// it's a type the viewer shows, otherwise (e.g. a folder) with its
-/// default program.
-pub(crate) fn open_link(doc: &mut Doc, path: PathBuf, to_open: &mut Vec<Open>, ctx: &Context) {
+/// Open `path`, a local file linked from `doc` or picked from its Recent
+/// menu: in a tab of its own if it's a type the viewer shows, otherwise (e.g.
+/// a folder) with its default program. Returns whether that program opened it.
+pub(crate) fn open_link(
+    doc: &mut Doc,
+    path: PathBuf,
+    to_open: &mut Vec<Open>,
+    ctx: &Context,
+) -> bool {
     if !path.exists() {
-        doc.notice = Some(format!("Link target not found: {}", path.display()));
+        doc.notice = Some(format!("Not found: {}", path.display()));
     } else if can_view(&path) {
         to_open.push(Open {
             path,
@@ -956,7 +971,11 @@ pub(crate) fn open_link(doc: &mut Doc, path: PathBuf, to_open: &mut Vec<Open>, c
         ctx.request_repaint_of(ViewportId::ROOT);
     } else if let Err(e) = open_with_default_app(&path) {
         doc.notice = Some(format!("Couldn't open {}: {e}", path.display()));
+    } else {
+        return true;
     }
+
+    false
 }
 
 /// The file opened as `given`, as the Files panel lists it: its canonical
