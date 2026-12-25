@@ -502,11 +502,19 @@ fn dir_col_width(ui: &Ui, prefix_chars: usize, label_chars: usize, buttons: &[ch
 }
 
 /// A row of the Bookmarks panel, in [sort_bookmarks]'s order.
-pub type BookmarkRow = TreeRow<SavedEntry>;
+pub type BookmarkRow = TreeRow<BookmarkItem>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct BookmarkItem {
+    pub entry: SavedEntry,
+    /// Nested under a dir that isn't its direct parent: those between aren't
+    /// bookmarked.
+    pub skips_dirs: bool,
+}
 
 /// The order the Bookmarks panel lists `bookmarks` in for `sort`. A bookmark
-/// whose parent dir is also bookmarked is nested under it, among its siblings
-/// in that order. `custom` is the order for [BookmarkSort::Custom]; bookmarks
+/// is nested under its nearest bookmarked ancestor, among its siblings in that
+/// order. `custom` is the order for [BookmarkSort::Custom]; bookmarks
 /// it doesn't name (added since) follow it, as for [BookmarkSort::Added].
 /// `visits` is for [BookmarkSort::Recent], most recent last; a bookmark goes
 /// by the latest visit to it or anything nested under it. Unvisited ones
@@ -520,12 +528,13 @@ pub fn sort_bookmarks(
     // Dirs come first, so a dir's index here is its index in `bookmarks.dirs`.
     let (entries, paths): (Vec<SavedEntry>, Vec<&Path>) = bookmarks.entries().unzip();
 
-    // Each bookmark's parent dir's bookmark, if that's one.
+    // Each bookmark's nearest bookmarked ancestor.
     let parent: Vec<Option<usize>> = paths
         .iter()
         .map(|b| {
-            b.parent()
-                .and_then(|p| bookmarks.dirs.iter().position(|o| o == p))
+            b.ancestors()
+                .skip(1)
+                .find_map(|a| bookmarks.dirs.iter().position(|o| o == a))
         })
         .collect();
 
@@ -566,7 +575,7 @@ pub fn sort_bookmarks(
         }),
     }
 
-    // Each bookmark's children, and those with no bookmarked parent, in order.
+    // Each bookmark's children, and those with no bookmarked ancestor, in order.
     let mut children = vec![Vec::new(); paths.len()];
     let mut top = Vec::new();
     for &i in &order {
@@ -579,7 +588,11 @@ pub fn sort_bookmarks(
     tree::flatten(&top, |i| children[i].clone())
         .into_iter()
         .map(|r| TreeRow {
-            item: entries[r.item],
+            item: BookmarkItem {
+                entry: entries[r.item],
+                skips_dirs: parent[r.item]
+                    .is_some_and(|p| paths[r.item].parent() != Some(paths[p])),
+            },
             lines: r.lines,
         })
         .collect()
@@ -670,9 +683,9 @@ fn bookmark_drop_slot(rows: &[(usize, Rect)], pos: Pos2, gap: f32) -> Option<(us
 
 /// Display bookmarks as a clickable list, in columns when the panel is wide
 /// enough, in the order picked at the top (see [sort_bookmarks]), with each
-/// bookmark nested under its parent dir's, if that's bookmarked too. The
-/// active tab's dir has a gold background, and other open tabs' dirs a blue
-/// one (see [RowHighlight]).
+/// bookmark nested under its nearest bookmarked ancestor. A dotted connector
+/// marks unbookmarked dirs between the two. The active tab's dir has a gold
+/// background, and other open tabs' dirs a blue one (see [RowHighlight]).
 /// Clicking a row cd's to that bookmark, and middle-clicking opens it in a new
 /// tab; a file's row opens the file. In Custom order, dragging a row moves it.
 /// The `x` removes it from the list, and "Cleanup" removes every bookmark
@@ -750,10 +763,11 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
             // Rows are numbered by their place in the panel's order, which is
             // what `bm <n>` takes.
             ui::list_columns(ui, &state.ui.bookmarks_filter, min_width, |ui, n| {
-                let Some(TreeRow { item: entry, lines }) = sorted.get(n) else {
+                let Some(TreeRow { item, lines }) = sorted.get(n) else {
                     return;
                 };
-                let Some(bm) = bookmarks.path(*entry) else {
+                let entry = item.entry;
+                let Some(bm) = bookmarks.path(entry) else {
                     return;
                 };
 
@@ -780,7 +794,7 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
                         }
                     }
 
-                    if let Some(a) = row_click(&resp, *entry, bm, DirList::Bookmarks) {
+                    if let Some(a) = row_click(&resp, entry, bm, DirList::Bookmarks) {
                         action = Some(a);
                     }
                     resp.context_menu(|ui| {
@@ -799,19 +813,19 @@ pub(super) fn dir_bookmarks(state: &mut State, ui: &mut Ui) {
                         }
 
                         if ui.button("Remove from bookmarks").clicked() {
-                            action = Some(ListAction::RemoveBookmark(*entry));
+                            action = Some(ListAction::RemoveBookmark(entry));
                         }
                     });
 
                     if ui.small_button("x").clicked() {
-                        action = Some(ListAction::RemoveBookmark(*entry));
+                        action = Some(ListAction::RemoveBookmark(entry));
                     }
                 });
 
                 let end = left + lines.len() as f32 * indent - 2.;
-                tree::paint_lines(ui, lines, left, end, row.response.rect.y_range(), gap);
-
                 let y = row.response.rect.y_range();
+                tree::paint_lines(ui, lines, left, end, y, gap, item.skips_dirs);
+
                 if kind.is_some() {
                     let rect = drop_row_rect(ui, y, single_column);
                     file_browser::saved_dir_drop_target(ui, rect, bm);

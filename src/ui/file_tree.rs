@@ -315,7 +315,7 @@ fn tree_row(
         // As `paint_default_icon` sizes the arrow.
         end = slot.center().x - 0.375 * size - 1.;
     }
-    tree::paint_lines(ui, &row.lines, left, end, rect.y_range(), 0.);
+    tree::paint_lines(ui, &row.lines, left, end, rect.y_range(), 0., false);
 
     let path = f.path.clone();
     let action = if f.is_folder {

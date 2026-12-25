@@ -1,7 +1,11 @@
 //! Lists drawn as trees: the Bookmarks panel's nested rows, and the Files
 //! panel's tree.
 
-use egui::{Rangef, Ui};
+use egui::{Rangef, Shape, Ui, pos2};
+
+/// The dots of a dotted connector (see [paint_lines]).
+const DOT_SPACING: f32 = 3.;
+const DOT_RADIUS: f32 = 1.;
 
 /// A row of a tree list, in the order it's drawn.
 #[derive(Clone, Debug)]
@@ -52,7 +56,17 @@ fn push_rows<T: Copy>(
 /// of its content. The row starts at `left`, spans `row` vertically, and its
 /// `├` / `└` reaches across to `end`. Level `n`'s `│` is centered in the
 /// `n`th indent. `gap` is the space between rows, which the lines bridge.
-pub fn paint_lines(ui: &Ui, lines: &[bool], left: f32, end: f32, row: Rangef, gap: f32) {
+/// `dotted` draws the reach across as dots, for a row whose direct parent isn't
+/// listed.
+pub fn paint_lines(
+    ui: &Ui,
+    lines: &[bool],
+    left: f32,
+    end: f32,
+    row: Rangef,
+    gap: f32,
+    dotted: bool,
+) {
     let Some((&more, outer)) = lines.split_last() else {
         return;
     };
@@ -75,5 +89,17 @@ pub fn paint_lines(ui: &Ui, lines: &[bool], left: f32, end: f32, row: Rangef, ga
     let level = outer.len();
     let bottom = if more { bottom } else { mid };
     painter.vline(x(level), Rangef::new(top, bottom), stroke);
-    painter.hline(Rangef::new(x(level), end), mid, stroke);
+
+    if dotted {
+        let start = pos2(x(level) + DOT_SPACING, mid);
+        let dots = Shape::dotted_line(
+            &[start, pos2(end, mid)],
+            ui.visuals().weak_text_color(),
+            DOT_SPACING,
+            DOT_RADIUS,
+        );
+        painter.extend(dots);
+    } else {
+        painter.hline(Rangef::new(x(level), end), mid, stroke);
+    }
 }

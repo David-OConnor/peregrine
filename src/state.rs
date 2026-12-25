@@ -2125,7 +2125,7 @@ impl State {
             .enumerate()
             .filter(|(_, r)| {
                 bookmarks
-                    .path(r.item)
+                    .path(r.item.entry)
                     .is_some_and(|p| path_contains(p, &needle))
             })
             .map(|(pos, _)| pos)
@@ -2138,7 +2138,7 @@ impl State {
 
     /// The bookmark the Bookmarks panel shows as number `n`.
     pub fn bookmark_at(&self, n: usize) -> Option<SavedEntry> {
-        self.ui.bookmarks_sorted.get(n).map(|r| r.item)
+        self.ui.bookmarks_sorted.get(n).map(|r| r.item.entry)
     }
 
     /// Mark `path` as the most recently visited bookmark, if it's one.
@@ -2182,7 +2182,7 @@ impl State {
             .ui
             .bookmarks_sorted
             .iter()
-            .filter_map(|r| self.bookmarks().path(r.item))
+            .filter_map(|r| self.bookmarks().path(r.item.entry))
             .map(Path::to_path_buf)
             .collect();
         if from >= order.len() || to >= order.len() || from == to {
